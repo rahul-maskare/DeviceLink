@@ -106,6 +106,7 @@ function onEvt(id, type, data) {
   } else if (type === 'hello') { d.model = m(data.model) || d.model; d.android = m(data.android) || d.android; save(); render(); }
   else if (type === 'revoked') { d.revoked = true; d.phonePk = null; save(); render(); }
   else if (type === 'rx') { if (Date.now() - (lastSave.get(id) || 0) > 5000) { lastSave.set(id, Date.now()); d.lastSeen = Date.now(); save(); } }
+  else if (type === 'code-paired') { if (pairing?.id === id) { $('#sasCode').textContent = data.sas; $('#sas').hidden = false; setStatus('Phone entered the code and approved. Connecting…'); } }
 }
 const m = v => typeof v === 'string' ? v.slice(0, 60) : null;
 
@@ -131,6 +132,9 @@ async function openPair(d) {
     if (pairing?.id !== d.id) return;
     offerCode = code; drawQr($('#offerQr'), code);
     $('#offerState').textContent = 'Valid for 10 minutes. Keep this window open until the phone shows its answer.';
+    $('#pairCode').textContent = '••••••••';
+    S.publishPairingCode(d, code).then(c => { if (pairing?.id === d.id) $('#pairCode').textContent = c.match(/.{1,4}/g).join('-'); })
+      .catch(() => { if (pairing?.id === d.id) $('#pairCode').textContent = 'unavailable'; });
   } catch (e) { if (e.message !== 'Cancelled') { $('#offerState').textContent = ''; setStatus('Could not create the offer: ' + e.message, 'err'); } }
   render();
 }
@@ -181,6 +185,7 @@ $('#scanBtn').onclick = async () => {
 const FEATURES = [
   ['Pairing with signed QR codes, per-device keys', 1], ['Peer-to-peer encrypted DataChannel', 1],
   ['Automatic reconnect via free relay, no scan after first pairing', 1],
+  ['Typed short code as an alternative to scanning the QR', 1],
   ['Device cards, search, rename, remove', 1], ['Online/offline badge and last seen (local)', 1], ['Light and dark theme', 1],
   ['Battery, storage, permissions, activity log (Part 2)', 0], ['Notifications and Ring (Part 3)', 0], ['Live location (Part 4)', 0],
   ['Live camera (Part 5)', 0], ['Live audio (Part 6)', 0], ['Lost mode, geofence, chat, files, SOS and more (Part 7)', 0]

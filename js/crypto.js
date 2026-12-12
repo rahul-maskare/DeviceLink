@@ -53,3 +53,13 @@ export async function unpack(text) {
   try { return JSON.parse(dec.decode(await pipe(b64u.dec(text.slice(4)), new DecompressionStream('deflate-raw')))); }
   catch { throw new Error('The code is damaged or incomplete. Scan or paste it again.'); }
 }
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // excludes I, L, O, U — avoids misread characters
+/** Short, easy-to-type pairing code (default 8 chars, ~40 bits from crypto.getRandomValues). */
+export function shortCode(len = 8) {
+  const b = crypto.getRandomValues(new Uint8Array(len));
+  return [...b].map(x => CROCKFORD[x % 32]).join('');
+}
+export function normalizeCode(s) {
+  return String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+}

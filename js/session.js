@@ -41,7 +41,7 @@ async function buildOffer(device, stun, emit) {
   const old = sessions.get(device.id); if (old) end(old, 'restarted');
   const pc = new RTCPeerConnection({ iceServers: stun.length ? [{ urls: stun }] : [] });
   const dc = pc.createDataChannel('dl', { ordered: true });
-  const s = { id: device.id, pc, dc, emit, state: 'pairing', lastRx: 0, offerSdp: null, phonePk: device.phonePk || null, ended: false, cleanup: [], onEnd: null };
+  const s = { id: device.id, pc, dc, emit, state: 'pairing', lastRx: 0, offerSdp: null, phonePk: device.phonePk || null, sitePk: C.pubRaw(device.key), ended: false, cleanup: [], onEnd: null };
   sessions.set(device.id, s);
   emit(s.id, 'state', { state: 'pairing' });
 
@@ -96,7 +96,10 @@ export async function acceptAnswer(device, text) {
   return { sas: await C.sas(C.pubRaw(device.key), a.pk) };
 }
 
-export function cancel(id) { const s = sessions.get(id); if (s && s.state === 'pairing') end(s, 'cancelled'); }
+export function cancel(id) {
+  const s = sessions.get(id); if (s && s.state === 'pairing') end(s, 'cancelled');
+  const cw = codeWatchers.get(id); if (cw) { clearTimeout(cw.timer); codeWatchers.delete(id); if (mqttShared) mqttShared.publish('dl/pair/' + cw.code, '', true); }
+}
 
 export function disconnect(id) {
   const s = sessions.get(id); if (!s) return;
@@ -176,3 +179,67 @@ export function unwatch(id) {
   const s = sessions.get(id); if (s && s.state !== 'online') end(s, 'auto-reconnect stopped');
 }
 export function stopRelay() { relayWanted = false; watchers.forEach((w, id) => unwatch(id)); if (mqtt) { mqtt.close(); mqtt = null; } }
+
+// ---------------------------------------------------------------------------
+// Short typed pairing code: an alternative to scanning the QR for the FIRST
+// pairing of a device. Works over the same free relay used for auto-reconnect.
+// The code is a short-lived, random, single-use topic name — anyone who both
+// learns it AND connects within its 10-minute window could see a fingerprint
+// prompt appear on their own phone, but cannot complete a pairing without a
+// human tapping Approve there, and cannot touch an already-paired device.
+// ---------------------------------------------------------------------------
+let mqttShared = null;
+const codeWatchers = new Map(); // deviceId -> { code, timer }
+
+function ensureSharedMqtt() {
+  if (mqttShared) return mqttShared;
+  mqttShared = new MqttClient(RELAY_URL, 'dlweb-' + Math.random().toString(36).slice(2, 10));
+  mqttShared.addEventListener('message', e => onSharedMsg(e.detail));
+  mqttShared.connect();
+  return mqttShared;
+}
+function waitMqttOnline(client, ms = 8000) {
+  return new Promise((res, rej) => {
+    if (client.alive) return res();
+    const t = setTimeout(() => { client.removeEventListener('online', on); rej(new Error('Could not reach the relay. Check your internet connection.')); }, ms);
+    const on = () => { clearTimeout(t); client.removeEventListener('online', on); res(); };
+    client.addEventListener('online', on);
+  });
+}
+
+/** Publishes this device's current offer under a short code instead of (or alongside) the QR.
+ *  Call AFTER startPairing() has created the pairing session. Resolves once the offer is relayed. */
+export async function publishPairingCode(device, packedOffer) {
+  const client = ensureSharedMqtt();
+  await waitMqttOnline(client);
+  const code = C.shortCode();
+  client.publish('dl/pair/' + code, packedOffer, true);
+  client.subscribe('dl/pair/' + code + '/a');
+  const timer = setTimeout(() => {
+    codeWatchers.delete(device.id);
+    client.publish('dl/pair/' + code, '', true);
+    const s = sessions.get(device.id); if (s && s.state === 'pairing') end(s, 'pairing code expired');
+  }, 10 * 60 * 1000);
+  codeWatchers.set(device.id, { code, timer });
+  return code;
+}
+async function onSharedMsg({ topic, payload }) {
+  for (const [deviceId, cw] of codeWatchers) {
+    if (topic !== 'dl/pair/' + cw.code + '/a' || !payload) continue;
+    const s = sessions.get(deviceId);
+    if (!s || s.state !== 'pairing') continue;
+    try {
+      const a = await C.unpack(payload);
+      if (a.v !== 1 || a.k !== 'answer' || !a.pk || !a.sig || !a.sdp) continue;
+      const okSig = await C.verify(a.pk, a.sig, ['DLANSWER', await C.sha256hex(s.offerSdp), a.sdp].join('\n'));
+      if (!okSig) continue;
+      clearTimeout(cw.timer); codeWatchers.delete(deviceId);
+      mqttShared.publish('dl/pair/' + cw.code, '', true); // single-use: clear so the code can't be replayed
+      s.phonePk = a.pk;
+      await s.pc.setRemoteDescription({ type: 'answer', sdp: a.sdp });
+      const t = setTimeout(() => { if (s.state !== 'online') end(s, 'connect-timeout'); }, CONNECT_MS);
+      s.cleanup.push(() => clearTimeout(t));
+      s.emit(s.id, 'code-paired', { sas: await C.sas(s.sitePk, a.pk) });
+    } catch { /* malformed: ignore, keep waiting */ }
+  }
+}
