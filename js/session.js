@@ -4,10 +4,11 @@
 //   - relay:  carried automatically over a free public MQTT relay (every reconnect after pairing)
 import * as C from './crypto.js';
 import { MqttClient } from './mqtt.js';
+import { Backoff } from './backoff.js';
 
 export const DEFAULT_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
 export const RELAY_URL = 'wss://broker.emqx.io:8084/mqtt';
-const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000, RETRY_MS = 6000;
+const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000, OFFER_TIMEOUT_MS = 20000;
 const sessions = new Map();
 
 export const get = id => sessions.get(id);
@@ -46,7 +47,7 @@ async function buildOffer(device, stun, emit) {
   emit(s.id, 'state', { state: 'pairing' });
 
   dc.onopen = () => {
-    s.lastRx = Date.now(); s.state = 'online';
+    s.lastRx = Date.now(); s.state = 'online'; s.onOnline?.();
     send(s, { t: 'hello', app: 'DeviceLink Web', v: 1 });
     const hb = setInterval(() => {
       if (Date.now() - s.lastRx > DEAD_MS) return end(s, 'no heartbeat from phone');
@@ -60,6 +61,7 @@ async function buildOffer(device, stun, emit) {
     let m; try { m = JSON.parse(e.data); } catch { return; }
     if (m.t === 'bye' || m.t === 'revoked') { emit(s.id, m.t, m); end(s, m.t === 'revoked' ? 'access revoked on phone' : 'phone disconnected (' + (m.reason || 'bye') + ')'); }
     else if (m.t === 'hello') emit(s.id, 'hello', m);
+    else if (m.t !== 'pong') emit(s.id, 'msg', m); // status, notify-ack, location, ring-stopped, etc. — app-level payloads
     emit(s.id, 'rx', {});
   };
   dc.onclose = () => end(s, 'connection closed');
@@ -101,6 +103,14 @@ export function cancel(id) {
   const cw = codeWatchers.get(id); if (cw) { clearTimeout(cw.timer); codeWatchers.delete(id); if (mqttShared) mqttShared.publish('dl/pair/' + cw.code, '', true); }
 }
 
+/** Sends an app-level JSON message to an online device (notify, ring, track-request, ...). Returns false if not connected. */
+export function sendTo(id, obj) {
+  const s = sessions.get(id);
+  if (!s || s.state !== 'online') return false;
+  send(s, obj);
+  return true;
+}
+
 export function disconnect(id) {
   const s = sessions.get(id); if (!s) return;
   send(s, { t: 'bye', reason: 'user' });
@@ -134,18 +144,50 @@ async function subscribeFor(w) {
   offerNow(w);
 }
 
+function scheduleRetry(w, reason) {
+  w.offering = false;
+  if (!relayWanted) return;
+  clearTimeout(w.retryTimer);
+  const delay = w.backoff.next();
+  w.emit(w.device.id, 'retry', { inMs: delay, reason });
+  w.retryTimer = setTimeout(() => offerNow(w), delay);
+}
+
+/** Builds and publishes a fresh offer for this watcher, and — this is the actual fix for the
+ *  "stuck on Connecting forever" bug — guarantees the attempt is abandoned and retried with
+ *  backoff if no valid answer arrives within OFFER_TIMEOUT_MS. Every exit path from "offering"
+ *  goes through either a real connection or scheduleRetry(); none can hang indefinitely. */
 async function offerNow(w) {
-  if (!relayWanted || w.offering || sessions.get(w.device.id)?.state === 'online') return;
+  if (w.cancelled || !relayWanted || w.offering || sessions.get(w.device.id)?.state === 'online') return;
   w.offering = true;
+  w.emit(w.device.id, 'state', { state: 'pairing' });
+  let s;
   try {
-    const s = await buildOffer(w.device, w.stun, w.emit);
-    s.onEnd = () => { w.offering = false; if (relayWanted) w.retryTimer = setTimeout(() => offerNow(w), RETRY_MS); };
+    s = await buildOffer(w.device, w.stun, w.emit);
+  } catch (e) {
+    if (w.cancelled) return; // superseded (e.g. by forceReconnect/unwatch) while we were awaiting: stop here
+    scheduleRetry(w, e?.message || 'could not build an offer'); return;
+  }
+  if (w.cancelled) { try { s.pc.close(); } catch {} sessions.delete(s.id); return; } // discard: nobody should act on this session
+
+  s.onOnline = () => { w.backoff.reset(); clearTimeout(w.offerWatchdog); };
+  s.onEnd = reason => { clearTimeout(w.offerWatchdog); if (!w.cancelled) scheduleRetry(w, reason); };
+  w.offerWatchdog = setTimeout(() => {
+    if (s.state === 'pairing') end(s, 'no answer from the phone (is the app open?)');
+  }, OFFER_TIMEOUT_MS);
+
+  try {
     const ts = Date.now(), site = location.host || 'local';
     const sig = await C.sign(w.device.key, ['DLOFFER', ts, site, s.offerSdp].join('\n'));
     const packed = await C.pack({ v: 1, k: 'offer', pk: C.pubRaw(w.device.key), ts, site, sig, sdp: s.offerSdp });
     const id = await pairId(C.pubRaw(w.device.key), w.device.phonePk);
+    if (w.cancelled) { clearTimeout(w.offerWatchdog); end(s, 'superseded'); return; }
+    if (!mqtt.alive) throw new Error('relay not connected');
     mqtt.publish('dl/' + id + '/offer', packed, true);
-  } catch { w.offering = false; if (relayWanted) w.retryTimer = setTimeout(() => offerNow(w), RETRY_MS); }
+  } catch (e) {
+    clearTimeout(w.offerWatchdog);
+    if (!s.ended) end(s, e?.message || 'could not publish the offer'); // triggers onEnd -> scheduleRetry (unless cancelled)
+  }
 }
 
 async function handleRelayMsg({ topic, payload }) {
@@ -168,17 +210,42 @@ async function handleRelayMsg({ topic, payload }) {
 export function watch(device, stun, emit) {
   relayWanted = true;
   let w = watchers.get(device.id);
-  if (!w) { w = { device, stun, emit, offering: false, topicAnswer: null, retryTimer: null }; watchers.set(device.id, w); }
+  if (!w) { w = { device, stun, emit, offering: false, topicAnswer: null, retryTimer: null, offerWatchdog: null, backoff: new Backoff(), cancelled: false }; watchers.set(device.id, w); }
   else { w.device = device; w.stun = stun; }
   ensureMqtt();
   if (mqtt.alive) subscribeFor(w);
 }
 export function unwatch(id) {
   const w = watchers.get(id); if (!w) return;
-  clearTimeout(w.retryTimer); watchers.delete(id);
+  w.cancelled = true;
+  clearTimeout(w.retryTimer); clearTimeout(w.offerWatchdog); watchers.delete(id);
   const s = sessions.get(id); if (s && s.state !== 'online') end(s, 'auto-reconnect stopped');
 }
 export function stopRelay() { relayWanted = false; watchers.forEach((w, id) => unwatch(id)); if (mqtt) { mqtt.close(); mqtt = null; } }
+
+/** What the "Force reconnect now" button calls. Detects and cleans up any existing/stale attempt,
+ *  resets backoff, forces the relay socket itself to reconnect immediately if it's down, and starts
+ *  a brand-new offer. Never leaves two overlapping attempts running for the same device. */
+export async function forceReconnect(device, stun, emit) {
+  const existing = sessions.get(device.id);
+  if (existing?.state === 'online') return { already: true };
+  const old = watchers.get(device.id);
+  if (old) { old.cancelled = true; clearTimeout(old.retryTimer); clearTimeout(old.offerWatchdog); }
+  if (existing) end(existing, 'force reconnect'); // clears old listeners via end()'s cleanup[], no duplicates left behind
+  relayWanted = true;
+  const w = { device, stun, emit, offering: false, topicAnswer: null, retryTimer: null, offerWatchdog: null, backoff: new Backoff(), cancelled: false };
+  watchers.set(device.id, w);
+  const client = ensureMqtt();
+  if (!client.alive) client.reconnectNow();
+  try {
+    await waitMqttOnline(client, 10000);
+  } catch (e) {
+    emit(device.id, 'state', { state: 'offline', reason: e.message, wasOnline: false, lastRx: 0 });
+    return { error: e.message };
+  }
+  await subscribeFor(w);
+  return { started: true };
+}
 
 // ---------------------------------------------------------------------------
 // Short typed pairing code: an alternative to scanning the QR for the FIRST

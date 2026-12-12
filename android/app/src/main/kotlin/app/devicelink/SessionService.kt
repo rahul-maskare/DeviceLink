@@ -36,7 +36,13 @@ sealed interface Ui {
     data class Ended(val msg: String) : Ui
 }
 
-object Bus { val ui = MutableStateFlow<Ui>(Ui.Idle) }
+object Bus {
+    val ui = MutableStateFlow<Ui>(Ui.Idle)
+    /** Part 4: a track-location request is awaiting on-phone approval (name of the requesting site). */
+    val trackRequest = MutableStateFlow<String?>(null)
+    val tracking = MutableStateFlow(false)
+    val ringing = MutableStateFlow(false)
+}
 
 private open class SdpAdapter : SdpObserver {
     override fun onCreateSuccess(d: SessionDescription?) {}
@@ -64,6 +70,10 @@ class SessionService : Service() {
         const val ACTION_STOP = "app.devicelink.STOP"
         const val ACTION_EMERGENCY = "app.devicelink.EMERGENCY"
         const val ACTION_REVOKE = "app.devicelink.REVOKE"
+        const val ACTION_RING_STOP = "app.devicelink.RING_STOP"
+        const val ACTION_TRACK_APPROVE = "app.devicelink.TRACK_APPROVE"
+        const val ACTION_TRACK_DENY = "app.devicelink.TRACK_DENY"
+        const val ACTION_TRACK_STOP_LOCAL = "app.devicelink.TRACK_STOP_LOCAL"
         private const val CH = "session"
         private const val NID = 1
         @Volatile var running = false
@@ -106,6 +116,10 @@ class SessionService : Service() {
     private var offerSdp = ""
     private var autoMode = false
     private var viaCode: String? = null
+    private val ring by lazy { RingController(applicationContext) }
+    private var locationTracker: LocationTracker? = null
+    private var statusTimer: Runnable? = null
+    private var pendingTrackId: String? = null
     @Volatile private var lastRx = 0L
 
     // relay / listen state
@@ -150,6 +164,10 @@ class SessionService : Service() {
                 if (ended) { Bus.ui.value = Ui.Idle; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
                 else end("Emergency disconnect. The next connection needs your approval again.", JSONObject().put("t", "bye").put("reason", "emergency"), resume = false)
             }
+            ACTION_RING_STOP -> { ring.stop(); Bus.ringing.value = false; send(JSONObject().put("t", "ring-stopped").put("reason", "phone")) }
+            ACTION_TRACK_APPROVE -> approveTrack()
+            ACTION_TRACK_DENY -> { pendingTrackId?.let { send(JSONObject().put("t", "track-denied").put("id", it)) }; pendingTrackId = null; Bus.trackRequest.value = null }
+            ACTION_TRACK_STOP_LOCAL -> stopTracking("phone")
             ACTION_REVOKE -> {
                 val pk = i?.getStringExtra("pk")
                 listenTopics.entries.removeAll { it.value.pk == pk }
@@ -175,9 +193,9 @@ class SessionService : Service() {
             }
             r.connect()
         }
-        val n = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         val notifText = "Waiting to reconnect (" + store.sites().size + " site" + (if (store.sites().size == 1) "" else "s") + ")"
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NID, buildNotif(notifText, listening = true), n) else startForeground(NID, buildNotif(notifText, listening = true))
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NID, buildNotif(notifText, listening = true), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        else startForeground(NID, buildNotif(notifText, listening = true))
         Bus.ui.value = Ui.Listening(store.sites().map { it.label })
     }
 
@@ -375,6 +393,7 @@ class SessionService : Service() {
         Bus.ui.value = Ui.Connected(siteLabel, sas, lastRx, autoMode)
         notify((if (autoMode) "Connected automatically to " else "Connected to ") + siteLabel, listening = false)
         h.postDelayed(watchdog, 5000)
+        startStatusLoop()
     }
 
     private val watchdog = object : Runnable {
@@ -391,7 +410,52 @@ class SessionService : Service() {
         when (m.optString("t")) {
             "ping" -> send(JSONObject().put("t", "pong").put("n", m.opt("n")))
             "bye", "revoked" -> end("The website ended the session.", null, resume = true)
+            "notify" -> {
+                val id = m.optString("id")
+                NotifyDeliver.show(this, m.optString("title", "DeviceLink"), m.optString("body", ""), m.optString("importance") == "important", id.hashCode())
+                send(JSONObject().put("t", "notify-ack").put("id", id).put("ts", System.currentTimeMillis()))
+            }
+            "ring" -> { if (ring.start()) { Bus.ringing.value = true; send(JSONObject().put("t", "ring-ack").put("id", m.optString("id"))) } }
+            "ring-stop" -> { ring.stop(); Bus.ringing.value = false; send(JSONObject().put("t", "ring-stopped").put("reason", "site")) }
+            "track-request" -> { pendingTrackId = m.optString("id"); Bus.trackRequest.value = siteLabel }
+            "track-stop" -> stopTracking("site")
         }
+    }
+
+    // ---------- Part 2: periodic status ----------
+    private fun startStatusLoop() {
+        val tick = object : Runnable {
+            override fun run() {
+                if (!connected) return
+                send(StatusCollector.collect(this@SessionService))
+                h.postDelayed(this, 30_000)
+            }
+        }
+        statusTimer = tick
+        send(StatusCollector.collect(this)) // immediately, then every 30s
+        h.postDelayed(tick, 30_000)
+    }
+
+    // ---------- Part 4: live location ----------
+    private fun approveTrack() {
+        val id = pendingTrackId ?: return
+        Bus.trackRequest.value = null
+        val tracker = LocationTracker(this) { lat, lng, acc ->
+            send(JSONObject().put("t", "location").put("lat", lat).put("lng", lng).put("accuracy", acc).put("ts", System.currentTimeMillis()))
+        }
+        if (tracker.start()) {
+            locationTracker = tracker; Bus.tracking.value = true
+            send(JSONObject().put("t", "track-approved").put("id", id))
+            notify("Connected to $siteLabel — sharing location", listening = false)
+        } else {
+            send(JSONObject().put("t", "track-denied").put("id", id)) // permission not actually granted on this phone
+        }
+        pendingTrackId = null
+    }
+    private fun stopTracking(reason: String) {
+        locationTracker?.stop(); locationTracker = null
+        if (Bus.tracking.value) { Bus.tracking.value = false; send(JSONObject().put("t", "track-stopped").put("reason", reason)) }
+        if (!ended) notify((if (autoMode) "Connected automatically to " else "Connected to ") + siteLabel, listening = false)
     }
 
     private fun send(o: JSONObject) {
@@ -419,6 +483,10 @@ class SessionService : Service() {
         try { pc?.close(); pc?.dispose() } catch (_: Exception) {}
         dc = null; pc = null
         relayForCode?.let { try { it.close() } catch (_: Exception) {} }; relayForCode = null; viaCode = null
+        statusTimer?.let { h.removeCallbacks(it) }; statusTimer = null
+        locationTracker?.stop(); locationTracker = null; Bus.tracking.value = false
+        ring.stop(); Bus.ringing.value = false
+        pendingTrackId = null; Bus.trackRequest.value = null
     }
 
     override fun onDestroy() {
@@ -431,9 +499,12 @@ class SessionService : Service() {
     }
 
     // ---------- notification ----------
+    // Always include the location type alongside connectedDevice: a track-request can arrive at any
+    // point during an active session, and Android 14+ checks the foreground service's declared type
+    // at the moment it actually touches location, not just once at startup.
     private fun startFg(text: String) {
         val n = buildNotif(text, listening = false)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
         else startForeground(NID, n)
     }
     private fun notify(text: String, listening: Boolean) = getSystemService(NotificationManager::class.java).notify(NID, buildNotif(text, listening))

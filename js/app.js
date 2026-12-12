@@ -1,5 +1,6 @@
 import * as C from './crypto.js';
 import * as S from './session.js';
+import * as D from './details.js';
 
 const $ = s => document.querySelector(s);
 const K = { dev: 'dl.devices', set: 'dl.settings', n: 'dl.counter' };
@@ -44,10 +45,12 @@ $('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
 $('#search').oninput = e => { query = e.target.value; render(); };
 
 // ---------- device list ----------
+const nextRetry = new Map(); // deviceId -> epoch ms of the next scheduled attempt
 function status(d) {
   const s = S.get(d.id);
   if (s?.state === 'online') return 'online';
   if (s?.state === 'pairing') return d.phonePk ? 'connecting' : 'pairing';
+  if (d.phonePk && nextRetry.get(d.id) > Date.now()) return 'retrying';
   return d.revoked ? 'revoked' : 'offline';
 }
 function render() {
@@ -57,19 +60,27 @@ function render() {
   $('#empty').textContent = !devices.length ? 'No devices yet. Choose “Add device” to pair a phone.' : !list.length ? 'No device matches your search.' : '';
   for (const d of list) {
     const st = status(d);
-    const label = { online: 'Online', offline: 'Offline', pairing: 'Pairing', connecting: 'Connecting…', revoked: 'Access revoked' }[st];
+    const label = { online: 'Online', offline: 'Offline', pairing: 'Pairing', connecting: 'Connecting…', retrying: 'Retrying soon…', revoked: 'Access revoked' }[st];
     const info = [d.model, d.android && 'Android ' + d.android].filter(Boolean).join(', ') || 'Not connected yet';
-    grid.append(h('article', { class: 'card' },
+    const card = h('article', { class: 'card' },
       h('div', { class: 'row' }, h('div', { class: 'avatar' }, '📱'),
         h('div', { class: 'grow' }, h('h3', {}, d.name), h('div', { class: 'muted' }, info)),
         h('span', { class: 'badge ' + st }, label)),
       h('div', { class: 'muted' }, 'Last seen: ' + (st === 'online' ? 'now' : ago(d.lastSeen))),
       h('div', { class: 'actions' },
         st === 'online' ? h('button', { onclick: () => S.disconnect(d.id) }, 'Disconnect')
-          : d.phonePk ? h('button', { onclick: () => { S.unwatch(d.id); S.watch(d, settings.stun, onEvt); toast('Reconnecting ' + d.name + '…'); } }, 'Force reconnect now')
+          : d.phonePk ? h('button', { onclick: async () => {
+              toast('Reconnecting ' + d.name + '…');
+              const r = await S.forceReconnect(d, settings.stun, onEvt);
+              if (r?.already) toast(d.name + ' is already online');
+              else if (r?.error) toast('Could not reconnect: ' + r.error);
+            } }, 'Force reconnect now')
           : h('button', { class: 'primary', onclick: () => openPair(d) }, 'Pair'),
         h('button', { onclick: () => rename(d) }, 'Rename'),
-        h('button', { class: 'danger', onclick: () => remove(d) }, 'Remove'))));
+        h('button', { class: 'danger', onclick: () => remove(d) }, 'Remove'),
+        d.phonePk ? h('button', { onclick: () => D.toggle(d.id) }, D.isOpen(d.id) ? 'Hide details' : 'Details') : null));
+    if (D.isOpen(d.id)) card.append(D.panel(d, st === 'online'));
+    grid.append(card);
   }
 }
 async function addDevice() {
@@ -96,17 +107,21 @@ function onEvt(id, type, data) {
       d.revoked = false; d.lastSeen = Date.now(); save();
       if (pairing?.id === id) setStatus('Connected. The phone is online.', 'ok');
       toast(d.name + ' is online');
+      D.onConnectionEvent(id, 'online', {});
     } else if (data.state === 'offline') {
       if (data.lastRx) { d.lastSeen = data.lastRx; save(); }
-      if (data.wasOnline) toast(d.name + ' is offline: ' + data.reason);
+      if (data.wasOnline) { toast(d.name + ' is offline: ' + data.reason); D.onConnectionEvent(id, 'offline', { reason: data.reason }); }
       else if (pairing?.id === id && data.reason === 'connect-timeout')
         setStatus('Could not connect. Use the same Wi-Fi, or add a STUN server in Settings, then try again.', 'err');
+      D.destroyMap(id);
     }
     render();
   } else if (type === 'hello') { d.model = m(data.model) || d.model; d.android = m(data.android) || d.android; save(); render(); }
-  else if (type === 'revoked') { d.revoked = true; d.phonePk = null; save(); render(); }
+  else if (type === 'revoked') { d.revoked = true; d.phonePk = null; save(); D.onConnectionEvent(id, 'revoked', {}); render(); }
   else if (type === 'rx') { if (Date.now() - (lastSave.get(id) || 0) > 5000) { lastSave.set(id, Date.now()); d.lastSeen = Date.now(); save(); } }
   else if (type === 'code-paired') { if (pairing?.id === id) { $('#sasCode').textContent = data.sas; $('#sas').hidden = false; setStatus('Phone entered the code and approved. Connecting…'); } }
+  else if (type === 'retry') { nextRetry.set(id, Date.now() + data.inMs); render(); setTimeout(render, data.inMs + 300); }
+  else if (type === 'msg') D.handleDeviceMessage(d, data);
 }
 const m = v => typeof v === 'string' ? v.slice(0, 60) : null;
 
@@ -186,6 +201,11 @@ const FEATURES = [
   ['Pairing with signed QR codes, per-device keys', 1], ['Peer-to-peer encrypted DataChannel', 1],
   ['Automatic reconnect via free relay, no scan after first pairing', 1],
   ['Typed short code as an alternative to scanning the QR', 1],
+  ['Timeout + retry so a connection never hangs on "Connecting" forever', 1],
+  ['Force reconnect now (cleans up stale attempts, no duplicates)', 1],
+  ['Part 2: battery, network, storage, device info, permissions, activity log', 1],
+  ['Part 3: send notifications + delivery status, ring at max volume', 1],
+  ['Part 4: on-demand live location with approval, map, Stop', 1],
   ['Device cards, search, rename, remove', 1], ['Online/offline badge and last seen (local)', 1], ['Light and dark theme', 1],
   ['Battery, storage, permissions, activity log (Part 2)', 0], ['Notifications and Ring (Part 3)', 0], ['Live location (Part 4)', 0],
   ['Live camera (Part 5)', 0], ['Live audio (Part 6)', 0], ['Lost mode, geofence, chat, files, SOS and more (Part 7)', 0]
@@ -216,6 +236,8 @@ function syncWatchers() {
     if (d.phonePk && !d.revoked) S.watch(d, settings.stun, onEvt);
   }
 }
+
+D.onDetailsChange(() => render());
 
 // ---------- boot ----------
 applyTheme(); render();

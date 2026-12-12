@@ -27,7 +27,7 @@ button.danger{color:var(--bad)}button.icon{padding:8px 11px}
 .avatar{width:42px;height:42px;border-radius:10px;background:var(--panel2);display:grid;place-items:center;font-size:20px}
 .muted{color:var(--mute);font-size:13px}
 .badge{font-size:12px;font-weight:600;padding:3px 9px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
-.badge.online{color:var(--ok)}.badge.offline{color:var(--mute)}.badge.pairing{color:var(--warn)}.badge.connecting{color:var(--warn)}.badge.revoked{color:var(--bad)}
+.badge.online{color:var(--ok)}.badge.offline{color:var(--mute)}.badge.pairing{color:var(--warn)}.badge.connecting{color:var(--warn)}.badge.retrying{color:var(--mute)}.badge.revoked{color:var(--bad)}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
 h2{margin:0 0 6px}h3{margin:18px 0 6px;font-size:15px}
 table{width:100%;border-collapse:collapse;margin-top:12px;background:var(--panel);border-radius:10px;overflow:hidden}
@@ -57,3 +57,17 @@ a{color:var(--accent)}
 .fp-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;opacity:.75}
 .fp{font-size:12px;background:var(--panel2);padding:2px 7px;border-radius:5px}
 .err-text{color:var(--bad)}
+
+.details{margin-top:12px;border-top:1px solid var(--line);padding-top:12px;display:flex;flex-direction:column;gap:10px}
+.details h4{margin:4px 0 2px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}
+.statusgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.statval{font-weight:600}
+.perms{grid-column:1/-1;display:flex;flex-direction:column;gap:4px}
+.permpill{font-size:12px;display:inline-block;margin-right:6px;padding:2px 8px;border-radius:99px}
+.permpill.ok{background:rgba(62,207,142,.15);color:var(--ok)}
+.permpill.no{background:rgba(240,100,90,.15);color:var(--bad)}
+.subsection{border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.subsection textarea{font-family:inherit;font-size:13px}
+.hist{list-style:none;margin:0;padding:0;max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:13px}
+.leafmap{height:220px;border-radius:10px;overflow:hidden;border:1px solid var(--line)}
+select{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px}

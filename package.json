@@ -1,0 +1,11 @@
+{
+  "name": "devicelink-tests",
+  "private": true,
+  "description": "Dev dependency for running the test suite only (web/ itself has no build step or dependencies).",
+  "scripts": {
+    "test": "for f in tests/*.test.mjs; do echo \"== $f ==\"; node \"$f\" || exit 1; done"
+  },
+  "devDependencies": {
+    "jsdom": "^31.2.0"
+  }
+}

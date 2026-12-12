@@ -111,6 +111,9 @@ fun Home() {
     val ctx = LocalContext.current
     val store = remember { Store.get(ctx) }
     val ui by Bus.ui.collectAsState()
+    val trackRequest by Bus.trackRequest.collectAsState()
+    val tracking by Bus.tracking.collectAsState()
+    val ringing by Bus.ringing.collectAsState()
     var sites by remember { mutableStateOf(store.sites()) }
     var pending by remember { mutableStateOf<PendingOffer?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -119,6 +122,10 @@ fun Home() {
     LaunchedEffect(ui) { sites = store.sites() }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val locationPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        if (results.values.any { it }) SessionService.command(ctx, SessionService.ACTION_TRACK_APPROVE)
+        else SessionService.command(ctx, SessionService.ACTION_TRACK_DENY)
+    }
     val notifOk = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     LaunchedEffect(Unit) {
@@ -200,7 +207,15 @@ fun Home() {
                     Text("● Online", fontWeight = FontWeight.Bold, color = Color(0xFF1B9E5F))
                     Text((if (u.auto) "Connected automatically to " else "Connected to ") + u.site)
                     Text("Since ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(u.since))}. Check code ${u.sas}.")
-                    Text("This version shares nothing except that you are online. Camera, mic and location are not used.")
+                    Text("Status (battery, network, storage) is shared automatically. Notifications and Ring work with no extra approval. Camera, mic, and location each need your approval every time, shown here.")
+                    if (ringing) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("🔊 Ringing", fontWeight = FontWeight.Bold, color = Color(0xFFB8860B))
+                        TextButton({ SessionService.command(ctx, SessionService.ACTION_RING_STOP) }) { Text("Stop") }
+                    }
+                    if (tracking) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("📍 Sharing location", fontWeight = FontWeight.Bold, color = Color(0xFF1B6EB9))
+                        TextButton({ SessionService.command(ctx, SessionService.ACTION_TRACK_STOP_LOCAL) }) { Text("Stop sharing") }
+                    }
                 }
             }
         }
@@ -252,6 +267,22 @@ fun Home() {
             },
             confirmButton = { TextButton({ SessionService.start(ctx, p.code, true); pending = null }) { Text("Pair") } },
             dismissButton = { TextButton({ pending = null }) { Text("Cancel") } }
+        )
+    }
+    trackRequest?.let { site ->
+        AlertDialog(
+            onDismissRequest = { }, // no outside-tap dismiss: this is a sensitive request, require an explicit choice
+            title = { Text("Share your location?") },
+            text = { Text("$site is asking to see this phone's live location. It will stay visible on screen and in the notification until you stop it, and you can stop it at any time.") },
+            confirmButton = {
+                TextButton({
+                    val fineOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    val coarseOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    if (fineOk || coarseOk) SessionService.command(ctx, SessionService.ACTION_TRACK_APPROVE)
+                    else locationPerm.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                }) { Text("Share location") }
+            },
+            dismissButton = { TextButton({ SessionService.command(ctx, SessionService.ACTION_TRACK_DENY) }) { Text("Deny") } }
         )
     }
     error?.let { e ->

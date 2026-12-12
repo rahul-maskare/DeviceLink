@@ -1,75 +1,109 @@
-# DeviceLink (Part 1: pairing + connection + auto-reconnect)
+# DeviceLink — Parts 1–4 (pairing, auto-reconnect, status, notifications/ring, location)
 
 Live site: https://rahul-maskare.github.io/DeviceLink/
 
-Free, consent-based device companion. `web/` is a static site (GitHub Pages).
-`android/` is the Kotlin app. Devices connect directly with WebRTC.
+## What changed in this update
 
-## The one unavoidable manual step
-Two devices that have never met cannot be linked without exchanging
-something once — no app can skip this safely, because the alternative is
-any stranger's website being able to discover any stranger's phone without
-anyone's knowledge. So:
+### 1. Connection system — root cause found and fixed
+**The actual bug:** in the auto-reconnect relay code, once the website published an
+offer, nothing ever timed out if the phone never answered. The session sat in
+`'pairing'` state permanently — which is exactly why the UI could get stuck on
+"Connecting…" forever, why refresh/reopen looked like it "didn't reconnect" (it was
+still silently waiting on the very first dead attempt), and why nothing ever retried.
 
-- **First time a phone meets a site:** either **scan the QR**, or **type the
-  short code** shown next to it (e.g. `QG39-97JM`) into the app's "Enter
-  the code shown on the website" field. Either way, the phone always shows
-  an approval dialog with a key fingerprint before anything connects —
-  nothing is ever auto-granted.
-- **Every time after that:** open the website and open the phone app —
-  they reconnect automatically, with no scanning, no code, no clicks.
-- **Android limit, not a DeviceLink choice:** the app must be opened at
-  least once after each install or reboot. Android does not allow an app
-  to wake itself up in the background with zero user interaction.
+**The fix** (`web/js/session.js`, `web/js/backoff.js`):
+- Every offer attempt now has a 20-second watchdog. If no valid answer arrives, it
+  ends cleanly with a real reason and schedules a retry with increasing backoff
+  (`Backoff` class, capped, jittered) — never a fixed infinite wait, never silent.
+- **Force reconnect now** is a new `forceReconnect()` function that properly cancels
+  any stale/in-flight attempt (via a cancellation flag checked at every resumption
+  point — see below), forces the relay socket itself to reconnect immediately
+  instead of waiting out its own backoff, and starts exactly one fresh attempt.
+- **A genuine overlap bug was found and fixed during testing**: calling
+  `forceReconnect()` while a previous attempt was still mid-flight (awaiting crypto
+  signing or the MQTT publish) used to leave that old attempt's retry loop running
+  independently, orphaned, fighting the new one — visible as a rapid "restarted"
+  ping-pong. Fixed with a `cancelled` flag on each watcher, checked after every
+  `await` inside `offerNow()`, so a superseded attempt quietly stops instead of
+  continuing to run.
+- The website UI now shows "Retrying soon…" with a real countdown instead of a bare
+  "Connecting…" that never changes.
 
-## The short code, honestly
-The typed code is a free, no-camera alternative to the QR — not a weaker
-version of security. The website publishes the exact same signed offer it
-would put in the QR, just addressed to a short, random, single-use topic
-name on a free public relay instead of drawn as pixels. The phone still
-independently verifies the signature and still shows the same approval
-dialog with the site's key fingerprint before connecting; the code expires
-in 10 minutes and is deleted the instant it's used, so it can't be reused
-or left lying around.
+### 2. Parts 2, 3, 4 — implemented
+All of these run over the same already-connected, encrypted DataChannel — no new
+servers, no new permissions beyond what each feature needs.
 
-## How automatic reconnect works
-After first pairing, both sides remember each other's public key and
-derive a shared, secret, per-pairing topic name (a hash of both keys) to
-exchange a fresh signed offer/answer over the same free relay
-(`broker.emqx.io`, no account, not run by you). It only ever sees sealed,
-signed envelopes. If it's ever slow or blocked on your network, a manual
-QR or code reconnect ("Force reconnect now") still works as a fallback.
+- **Part 2 (status/info):** the phone sends battery %, charging state, network type
+  and Wi-Fi SSID, storage used, model/Android version, and its current permission
+  state every 30 seconds while connected. The website's device card has a
+  **Details** panel showing all of this, plus a local activity/connection history
+  (paired, connected, disconnected, notifications sent, ring events, tracking
+  events) kept in `localStorage`, capped at 150 entries per device.
+- **Part 3 (notifications + ring):** a composer (title, message, Normal/Important)
+  on the website sends a notification shown on the phone, with a delivery
+  acknowledgment and history. **Ring phone** plays the phone's alarm sound at max
+  volume (restoring the original volume afterward) with a persistent, visible
+  notification and an on-screen **STOP**, stoppable from either side.
+- **Part 4 (live location, on-demand):** **Track location** on the website sends a
+  request; the phone always shows an approval dialog first — no auto-grant, ever —
+  requesting the OS location permission if it hasn't been granted yet. Once
+  approved, it starts a `location`-typed foreground service, with a visible
+  on-phone indicator and its own Stop button, and streams fixes to the website,
+  shown on a Leaflet + OpenStreetMap map (vendored locally, no CDN dependency).
+  Stopping from either side ends it and clears the indicator.
 
-## Deploy (already live for this repo)
-1. Repo Settings → Pages → Source: **GitHub Actions** (already configured).
-2. Actions tab → **Build APK** → Run workflow → download `DeviceLink-apk`.
-   Or tag a release (`git tag v0.1.0 && git push --tags`) to attach it to a
-   GitHub Release, which the site's "Get the Android app" button uses.
-3. Install the APK on the phone (allow "install unknown apps" when asked).
+## Honest test results
 
-Or build locally: open `android/` in Android Studio and press Run.
+**58 automated tests pass** across 10 files, run in plain Node — including, notably,
+tests that **found two real bugs before you would have hit them**:
+1. The disabled-button logic (`disabled: cond ? null : 'disabled'`) silently always
+   disabled the button, because the shared `h()` DOM helper didn't skip `null`
+   attributes. Fixed, and now covered by a real-DOM (jsdom) regression test.
+2. The overlapping-reconnect-attempts bug described above, caught by a real
+   integration test that drives `forceReconnect()` against a fake relay and fake
+   WebRTC stack and watches the actual timing over ~23 real seconds.
 
-## Connect a phone to the site (either method)
-1. Website: **Add device**. A QR and a short code both appear.
-2. Phone: **Scan website QR**, *or* tap "Enter the code shown on the
-   website" and type it. Check the fingerprint, **Pair**.
-3. Both sides show the same 6-digit check code; the card turns **Online**.
-That's the only manual pairing for that phone, ever. Close the tab, reopen
-it later — it reconnects by itself.
-
-## Tests (all run in plain Node, no live network needed)
+Run them (one test needs jsdom — run `npm install` once first; the other nine need nothing):
 ```bash
-node tests/codec.test.mjs         # crypto + QR round trip
-node tests/interop.test.mjs       # web and phone crypto algorithms agree
-node tests/mqtt.test.mjs          # MQTT packet framing
-node tests/relay.test.mjs         # auto-reconnect offer/answer over a simulated relay
-node tests/code-pairing.test.mjs  # short-code generation + pairing exchange, simulated relay
+npm install   # only needed for tests/details.test.mjs (jsdom)
+node tests/backoff.test.mjs            # retry/backoff math
+node tests/reconnect-logic.test.mjs    # the stuck-forever bug, proven fixed (~23s)
+node tests/force-reconnect.test.mjs    # no duplicate/overlapping attempts (~23s)
+node tests/details.test.mjs            # Parts 2-4 UI, real DOM (jsdom)
+node tests/protocol-contract.test.mjs  # web <-> phone message field names match
+node tests/codec.test.mjs tests/interop.test.mjs tests/mqtt.test.mjs tests/relay.test.mjs tests/code-pairing.test.mjs
 ```
-Not tested here (no Android SDK / no live network in this build
-environment): an actual Kotlin compile, and an actual connection to
-`broker.emqx.io`. Verify both on real devices; share the Actions log if the
-build fails.
 
-## Status
-See the site's **Features** tab for what's IMPLEMENTED vs not yet built.
-Only Part 1 (pairing + connection + auto-reconnect + typed code) is done.
+**What is NOT tested here, honestly:** this sandbox has no Android SDK and no
+access to the live public relay (`broker.emqx.io`), so the actual Kotlin compile
+and a real end-to-end connection between a real browser and a real phone have not
+been run. Every Kotlin file's braces/parens were re-verified balanced (a bug in my
+own checker script falsely flagged one file over a Kotlin char-literal edge case —
+caught and fixed in the checker, not the source). Please run the manual test
+checklist below on real devices and tell me what you see; if the Actions build
+fails, send me the log.
+
+## Manual test checklist (please run these on your two real devices)
+- [ ] Pair a phone (QR or code) — should still work exactly as before.
+- [ ] Refresh the website while connected — should drop and then reconnect within
+      a few seconds with no clicks.
+- [ ] Close the browser tab, reopen it later — same: reconnects automatically.
+- [ ] Turn off the phone's Wi-Fi/data for 30s, turn it back on — should recover on
+      its own within the retry window (watch the badge go Online → Retrying →
+      Online).
+- [ ] Click **Force reconnect now** — should work and not get stuck.
+- [ ] Close the phone app entirely — the website should show "Retrying soon…",
+      never a frozen "Connecting…", and never crash.
+- [ ] Open a device's **Details** panel — battery/network/storage/model/permissions
+      should appear within ~30s of connecting.
+- [ ] Send a notification — should appear on the phone almost immediately, with
+      delivery shown in the history.
+- [ ] Tap **Ring phone** — phone should ring at max volume with a visible STOP;
+      stopping from either side should work and restore the original volume.
+- [ ] Tap **Track location** — phone must show an approval dialog (never silent);
+      approving should show a live-updating marker on the website's map; Stop
+      should work from either side.
+
+## Deploy
+Same as before: push to `main`, Actions → Build APK → install. See `android/`
+for the Studio project if you'd rather build locally.

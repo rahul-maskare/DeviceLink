@@ -12,6 +12,8 @@ export class MqttClient extends EventTarget {
 
   connect() {
     if (this.closed) return;
+    clearTimeout(this._reconnectTimer);
+    try { this.ws?.close(); } catch {} // defensive: never leave a previous socket's handlers racing a new one
     this.ws = new WebSocket(this.url, 'mqtt');
     this.ws.binaryType = 'arraybuffer';
     this.ws.onopen = () => {
@@ -20,10 +22,20 @@ export class MqttClient extends EventTarget {
       this.ws.send(packet(T.CONNECT, 0, body));
     };
     this.ws.onmessage = e => this._feed(new Uint8Array(e.data));
-    this.ws.onclose = () => { this.alive = false; clearInterval(this._ping); if (!this.closed) setTimeout(() => this.connect(), 4000); this.dispatchEvent(new Event('offline')); };
+    this.ws.onclose = () => { this.alive = false; clearInterval(this._ping); if (!this.closed) this._reconnectTimer = setTimeout(() => this.connect(), 4000); this.dispatchEvent(new Event('offline')); };
     this.ws.onerror = () => {};
   }
   close() { this.closed = true; clearInterval(this._ping); try { this.ws?.send(packet(T.DISCONNECT, 0, [])); } catch {} try { this.ws?.close(); } catch {} }
+
+  /** Forces an immediate reconnect attempt instead of waiting out the automatic backoff timer.
+   *  Safe to call whether the socket is mid-connect, stuck, or already closed. */
+  reconnectNow() {
+    if (this.closed) return;
+    clearTimeout(this._reconnectTimer);
+    this.alive = false;
+    try { this.ws?.close(); } catch {}
+    this.connect();
+  }
 
   subscribe(topic) {
     this.subs.add(topic);
