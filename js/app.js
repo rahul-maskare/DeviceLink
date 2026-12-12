@@ -132,9 +132,9 @@ async function openPair(d) {
     if (pairing?.id !== d.id) return;
     offerCode = code; drawQr($('#offerQr'), code);
     $('#offerState').textContent = 'Valid for 10 minutes. Keep this window open until the phone shows its answer.';
-    $('#pairCode').textContent = '••••••••';
+    $('#pairCode').textContent = 'Generating…'; $('#pairCodeErr').hidden = true;
     S.publishPairingCode(d, code).then(c => { if (pairing?.id === d.id) $('#pairCode').textContent = c.match(/.{1,4}/g).join('-'); })
-      .catch(() => { if (pairing?.id === d.id) $('#pairCode').textContent = 'unavailable'; });
+      .catch(e => { if (pairing?.id === d.id) { $('#pairCode').textContent = 'Unavailable'; $('#pairCodeErr').hidden = false; $('#pairCodeErr').textContent = (e.message || 'Could not reach the relay') + ' — use the QR or “Copy full offer text” instead.'; } });
   } catch (e) { if (e.message !== 'Cancelled') { $('#offerState').textContent = ''; setStatus('Could not create the offer: ' + e.message, 'err'); } }
   render();
 }

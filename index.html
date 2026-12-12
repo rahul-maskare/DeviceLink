@@ -60,10 +60,14 @@
     <canvas id="offerQr" width="10" height="10"></canvas>
     <div id="offerState" class="muted"></div>
     <div class="code-box">
-      <span class="muted">Or on the phone, tap “Enter code” and type:</span>
-      <b id="pairCode" class="paircode">••••••••</b>
+      <span class="muted">Or on the phone, tap “Enter the code shown on the website” and type THIS code:</span>
+      <b id="pairCode" class="paircode">Generating…</b>
+      <div id="pairCodeErr" class="muted err-text" hidden></div>
     </div>
-    <div class="muted">Site key fingerprint: <b id="siteFp"></b> (the phone shows the same one when pairing)</div>
+    <div class="fp-row">
+      <span class="muted">(Not the code above — just for double-checking identity) Site key fingerprint:</span>
+      <code id="siteFp" class="fp"></code>
+    </div>
     <div class="actions"><button id="copyOffer">Copy full offer text (advanced / no internet)</button></div>
   </div>
   <div class="step">

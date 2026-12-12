@@ -1,0 +1,297 @@
+package app.devicelink
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.journeyapps.barcodescanner.BarcodeEncoder
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import java.text.DateFormat
+import java.util.Date
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { Home() }
+            }
+        }
+    }
+}
+
+private data class PendingOffer(val code: String, val site: String, val pk: String)
+
+/** Alternative to scanning: type the short code shown on the website. Same approval dialog follows. */
+@Composable
+private fun CodeEntry(ctx: android.content.Context) {
+    var typed by remember { mutableStateOf("") }
+    var open by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf<String?>(null) }
+    if (!open) {
+        TextButton({ open = true }, Modifier.fillMaxWidth()) { Text("Or enter the pairing code shown on the website") }
+    } else {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("This is the short PAIRING CODE box (2 groups of 4) — not the longer key fingerprint.", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(
+                typed, { typed = it.uppercase(); err = null }, Modifier.fillMaxWidth(),
+                placeholder = { Text("e.g. QG39-97JM") }, singleLine = true
+            )
+            err?.let { Text(it, color = Color(0xFFC0392B), style = MaterialTheme.typography.bodySmall) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button({
+                    val clean = typed.filter { it.isLetterOrDigit() }
+                    when {
+                        clean.length == 12 -> err = "That's 12 characters — this looks like the site's key fingerprint, not the pairing code. Use the shorter code (8 characters) shown separately on the website."
+                        clean.length != 8 -> err = "The pairing code is always 8 characters. Check the website and try again."
+                        else -> { SessionService.startWithCode(ctx, clean); open = false; typed = "" }
+                    }
+                }) { Text("Connect") }
+                TextButton({ open = false; typed = ""; err = null }) { Text("Cancel") }
+            }
+        }
+    }
+}
+
+@Composable
+fun Home() {
+    val ctx = LocalContext.current
+    val store = remember { Store.get(ctx) }
+    val ui by Bus.ui.collectAsState()
+    var sites by remember { mutableStateOf(store.sites()) }
+    var pending by remember { mutableStateOf<PendingOffer?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var revokeTarget by remember { mutableStateOf<Site?>(null) }
+    var showStun by remember { mutableStateOf(false) }
+    LaunchedEffect(ui) { sites = store.sites() }
+
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val notifOk = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(Unit) {
+        if (!notifOk) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+        SessionService.listen(ctx) // resumes automatic reconnection to already-paired sites, if any
+    }
+
+    val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
+        val txt = r.contents
+        if (txt != null) {
+            try {
+                val o = Crypto.parseOffer(txt)
+                if (store.find(o.pk) != null && !store.reapprove) SessionService.start(ctx, txt, false)
+                else pending = PendingOffer(txt, o.site, o.pk)
+            } catch (e: Exception) { error = e.message ?: "Invalid code." }
+        }
+    }
+    fun launchScan() = scan.launch(
+        ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the QR code shown on the website")
+            .setBeepEnabled(false).setOrientationLocked(false)
+    )
+
+    val active = ui is Ui.Working || ui is Ui.Answer || ui is Ui.Connected
+    val listening = ui is Ui.Listening && (ui as Ui.Listening).sites.isNotEmpty()
+
+    Column(
+        Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("DeviceLink", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+
+        when (val u = ui) {
+            Ui.Idle, is Ui.Ended -> {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("● Offline", fontWeight = FontWeight.Bold, color = Color.Gray)
+                        Text(if (u is Ui.Ended) u.msg else "No active session. The website shows this phone as Offline.")
+                    }
+                }
+                Button({ launchScan() }, Modifier.fillMaxWidth()) { Text("Scan website QR (pair a new site)") }
+                CodeEntry(ctx)
+            }
+            is Ui.Listening -> {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("● Waiting to reconnect", fontWeight = FontWeight.Bold, color = Color(0xFFB8860B))
+                        Text(
+                            if (u.sites.isEmpty()) "No paired sites yet."
+                            else "Will connect automatically the moment " + u.sites.joinToString(", ") + " is open. No action needed."
+                        )
+                    }
+                }
+                Button({ launchScan() }, Modifier.fillMaxWidth()) { Text("Scan website QR (pair a new site)") }
+                CodeEntry(ctx)
+            }
+            is Ui.Working -> Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.padding(2.dp)); Text(u.msg)
+                }
+            }
+            is Ui.Answer -> {
+                Text("Show this to the website", fontWeight = FontWeight.Bold)
+                Text("Website: ${u.site}")
+                val bmp = remember(u.code) {
+                    BarcodeEncoder().encodeBitmap(
+                        u.code, BarcodeFormat.QR_CODE, 1000, 1000,
+                        mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L, EncodeHintType.MARGIN to 2)
+                    ).asImageBitmap()
+                }
+                Image(bmp, "Answer QR code", Modifier.fillMaxWidth().aspectRatio(1f).background(Color.White), filterQuality = FilterQuality.None)
+                Text("Check code: ${u.sas}", fontWeight = FontWeight.Bold)
+                Text("The website shows the same 6 digits. If they differ, press STOP.")
+                OutlinedButton({
+                    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("DeviceLink answer", u.code))
+                }, Modifier.fillMaxWidth()) { Text("Copy answer code (paste it on the website)") }
+            }
+            is Ui.Connected -> Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("● Online", fontWeight = FontWeight.Bold, color = Color(0xFF1B9E5F))
+                    Text((if (u.auto) "Connected automatically to " else "Connected to ") + u.site)
+                    Text("Since ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(u.since))}. Check code ${u.sas}.")
+                    Text("This version shares nothing except that you are online. Camera, mic and location are not used.")
+                }
+            }
+        }
+
+        if (active || listening) {
+            Button({ SessionService.command(ctx, SessionService.ACTION_STOP) }, Modifier.fillMaxWidth()) {
+                Text(if (listening) "Stop waiting (go fully offline)" else "STOP session")
+            }
+            if (active) Button(
+                { SessionService.command(ctx, SessionService.ACTION_EMERGENCY) }, Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0392B))
+            ) { Text("Emergency disconnect") }
+            if (active) Text("Emergency disconnect ends the session at once. Every site must be approved again next time.", style = MaterialTheme.typography.bodySmall)
+            if (!notifOk) Text("Notifications are off, so the session notification is hidden. Allow them in system settings.", color = Color(0xFFC0392B))
+        }
+
+        HorizontalDivider()
+        Text("Paired websites", fontWeight = FontWeight.Bold)
+        if (sites.isEmpty()) Text("None yet.")
+        sites.forEach { s ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(s.label); Text("Key ${Crypto.fp(s.pk)}", style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton({ revokeTarget = s }) { Text("Revoke access", color = Color(0xFFC0392B)) }
+            }
+        }
+        OutlinedButton({ showStun = true }, Modifier.fillMaxWidth()) { Text("STUN servers (${store.stun.size})") }
+        Text(
+            "Honest status: once a site is paired, opening this app reconnects to it automatically — " +
+                "no scanning or tapping needed again. If the app is force-stopped, killed, or never opened " +
+                "after a reboot, the phone shows Offline; Android does not allow an app to wake itself up " +
+                "in the background. Reconnection uses a free public relay to pass the (signed, encrypted) " +
+                "connection details; it cannot read or alter your camera, mic or location, which still need " +
+                "separate approval.", style = MaterialTheme.typography.bodySmall
+        )
+    }
+
+    pending?.let { p ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Pair with ${p.site}?") },
+            text = {
+                Text(
+                    "Site key fingerprint: ${Crypto.fp(p.pk)}\n\nThe website shows the same fingerprint. " +
+                        "Approving lets this site open a connection to this phone while you keep the session running. " +
+                        "Nothing sensitive is shared. Later features will ask separately. You can revoke it any time."
+                )
+            },
+            confirmButton = { TextButton({ SessionService.start(ctx, p.code, true); pending = null }) { Text("Pair") } },
+            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } }
+        )
+    }
+    error?.let { e ->
+        AlertDialog(onDismissRequest = { error = null }, title = { Text("Cannot use this code") }, text = { Text(e) },
+            confirmButton = { TextButton({ error = null }) { Text("OK") } })
+    }
+    revokeTarget?.let { s ->
+        AlertDialog(
+            onDismissRequest = { revokeTarget = null },
+            title = { Text("Revoke ${s.label}?") },
+            text = { Text("This deletes the key for this site. It will be disconnected now and must be paired again.") },
+            confirmButton = {
+                TextButton({
+                    store.remove(s.pk); Crypto.deleteKey(s.alias)
+                    SessionService.command(ctx, SessionService.ACTION_REVOKE, s.pk)
+                    sites = store.sites(); revokeTarget = null
+                    SessionService.listen(ctx)
+                }) { Text("Revoke") }
+            },
+            dismissButton = { TextButton({ revokeTarget = null }) { Text("Cancel") } }
+        )
+    }
+    if (showStun) {
+        var txt by remember { mutableStateOf(store.stun.joinToString("\n")) }
+        AlertDialog(
+            onDismissRequest = { showStun = false },
+            title = { Text("STUN servers") },
+            text = {
+                Column {
+                    Text("One per line, like stun:stun.l.google.com:19302. Empty means same Wi-Fi only. Applies to the next pairing.")
+                    OutlinedTextField(txt, { txt = it }, minLines = 3)
+                }
+            },
+            confirmButton = {
+                TextButton({
+                    store.stun = txt.lines().map { it.trim() }.filter { it.startsWith("stun:") || it.startsWith("stuns:") }
+                    showStun = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton({ txt = Store.DEFAULT_STUN.joinToString("\n") }) { Text("Default") } }
+        )
+    }
+}
