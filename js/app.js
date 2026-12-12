@@ -47,7 +47,7 @@ $('#search').oninput = e => { query = e.target.value; render(); };
 function status(d) {
   const s = S.get(d.id);
   if (s?.state === 'online') return 'online';
-  if (s?.state === 'pairing') return 'pairing';
+  if (s?.state === 'pairing') return d.phonePk ? 'connecting' : 'pairing';
   return d.revoked ? 'revoked' : 'offline';
 }
 function render() {
@@ -57,7 +57,7 @@ function render() {
   $('#empty').textContent = !devices.length ? 'No devices yet. Choose “Add device” to pair a phone.' : !list.length ? 'No device matches your search.' : '';
   for (const d of list) {
     const st = status(d);
-    const label = { online: 'Online', offline: 'Offline', pairing: 'Pairing', revoked: 'Access revoked' }[st];
+    const label = { online: 'Online', offline: 'Offline', pairing: 'Pairing', connecting: 'Connecting…', revoked: 'Access revoked' }[st];
     const info = [d.model, d.android && 'Android ' + d.android].filter(Boolean).join(', ') || 'Not connected yet';
     grid.append(h('article', { class: 'card' },
       h('div', { class: 'row' }, h('div', { class: 'avatar' }, '📱'),
@@ -66,7 +66,8 @@ function render() {
       h('div', { class: 'muted' }, 'Last seen: ' + (st === 'online' ? 'now' : ago(d.lastSeen))),
       h('div', { class: 'actions' },
         st === 'online' ? h('button', { onclick: () => S.disconnect(d.id) }, 'Disconnect')
-          : h('button', { class: 'primary', onclick: () => openPair(d) }, d.phonePk ? 'Reconnect' : 'Pair'),
+          : d.phonePk ? h('button', { onclick: () => { S.unwatch(d.id); S.watch(d, settings.stun, onEvt); toast('Reconnecting ' + d.name + '…'); } }, 'Force reconnect now')
+          : h('button', { class: 'primary', onclick: () => openPair(d) }, 'Pair'),
         h('button', { onclick: () => rename(d) }, 'Rename'),
         h('button', { class: 'danger', onclick: () => remove(d) }, 'Remove'))));
   }
@@ -82,7 +83,7 @@ function rename(d) {
 }
 function remove(d) {
   if (!confirm('Remove ' + d.name + '? This deletes its key from this browser. Also use “Revoke access” in the phone app to remove the pairing there.')) return;
-  S.disconnect(d.id); devices = devices.filter(x => x.id !== d.id); save(); render();
+  S.unwatch(d.id); S.disconnect(d.id); devices = devices.filter(x => x.id !== d.id); save(); render();
 }
 $('#addBtn').onclick = addDevice;
 
@@ -145,7 +146,11 @@ async function connect() {
 $('#connectBtn').onclick = connect;
 $('#copyOffer').onclick = async () => { try { await navigator.clipboard.writeText(offerCode); toast('Offer code copied'); } catch { toast('Copy failed'); } };
 $('#pairClose').onclick = () => $('#pairDlg').close();
-$('#pairDlg').addEventListener('close', () => { stopScan(); if (pairing) S.cancel(pairing.id); pairing = null; render(); });
+$('#pairDlg').addEventListener('close', () => {
+  stopScan();
+  if (pairing) { if (pairing.phonePk) S.watch(pairing, settings.stun, onEvt); else S.cancel(pairing.id); }
+  pairing = null; render();
+});
 
 let scanStream = null, raf = 0;
 function stopScan() {
@@ -175,6 +180,7 @@ $('#scanBtn').onclick = async () => {
 // ---------- features / settings ----------
 const FEATURES = [
   ['Pairing with signed QR codes, per-device keys', 1], ['Peer-to-peer encrypted DataChannel', 1],
+  ['Automatic reconnect via free relay, no scan after first pairing', 1],
   ['Device cards, search, rename, remove', 1], ['Online/offline badge and last seen (local)', 1], ['Light and dark theme', 1],
   ['Battery, storage, permissions, activity log (Part 2)', 0], ['Notifications and Ring (Part 3)', 0], ['Live location (Part 4)', 0],
   ['Live camera (Part 5)', 0], ['Live audio (Part 6)', 0], ['Lost mode, geofence, chat, files, SOS and more (Part 7)', 0]
@@ -199,8 +205,16 @@ $('#wipeBtn').onclick = () => {
   document.querySelectorAll('#apkLink,.apkInline').forEach(a => a.href = url);
 })();
 
+// ---------- auto-reconnect (relay) ----------
+function syncWatchers() {
+  for (const d of devices) {
+    if (d.phonePk && !d.revoked) S.watch(d, settings.stun, onEvt);
+  }
+}
+
 // ---------- boot ----------
 applyTheme(); render();
+syncWatchers();
 setInterval(render, 30000);
 const missing = !window.isSecureContext || !crypto.subtle ? 'This page needs HTTPS (or localhost) for its crypto. Open it from github.io or a local server.'
   : typeof CompressionStream === 'undefined' || typeof RTCPeerConnection === 'undefined' ? 'This browser lacks WebRTC or CompressionStream. Use a current Chrome, Edge, Firefox or Safari.' : '';

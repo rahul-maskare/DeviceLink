@@ -27,7 +27,7 @@ button.danger{color:var(--bad)}button.icon{padding:8px 11px}
 .avatar{width:42px;height:42px;border-radius:10px;background:var(--panel2);display:grid;place-items:center;font-size:20px}
 .muted{color:var(--mute);font-size:13px}
 .badge{font-size:12px;font-weight:600;padding:3px 9px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
-.badge.online{color:var(--ok)}.badge.offline{color:var(--mute)}.badge.pairing{color:var(--warn)}.badge.revoked{color:var(--bad)}
+.badge.online{color:var(--ok)}.badge.offline{color:var(--mute)}.badge.pairing{color:var(--warn)}.badge.connecting{color:var(--warn)}.badge.revoked{color:var(--bad)}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
 h2{margin:0 0 6px}h3{margin:18px 0 6px;font-size:15px}
 table{width:100%;border-collapse:collapse;margin-top:12px;background:var(--panel);border-radius:10px;overflow:hidden}

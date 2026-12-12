@@ -1,8 +1,13 @@
-// One WebRTC session per device. DataChannel only. Serverless signalling via signed codes.
+// One WebRTC session per device. DataChannel only.
+// Two ways to exchange the offer/answer (both produce the identical signed envelopes):
+//   - manual: shown as a QR / paste code (first pairing, or a forced reconnect)
+//   - relay:  carried automatically over a free public MQTT relay (every reconnect after pairing)
 import * as C from './crypto.js';
+import { MqttClient } from './mqtt.js';
 
 export const DEFAULT_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
-const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000;
+export const RELAY_URL = 'wss://broker.emqx.io:8084/mqtt';
+const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000, RETRY_MS = 6000;
 const sessions = new Map();
 
 export const get = id => sessions.get(id);
@@ -28,14 +33,15 @@ function end(s, reason) {
   try { s.pc.close(); } catch {}
   if (sessions.get(s.id) === s) sessions.delete(s.id);
   s.emit(s.id, 'state', { state: 'offline', reason, wasOnline, lastRx: s.lastRx });
+  if (s.onEnd) s.onEnd(reason);
 }
 
-/** Creates the offer code (string) for QR/paste. Replaces any session for this device. */
-export async function startPairing(device, stun, emit) {
+/** Builds a fresh RTCPeerConnection + offer for a device. Shared by the QR path and the relay path. */
+async function buildOffer(device, stun, emit) {
   const old = sessions.get(device.id); if (old) end(old, 'restarted');
   const pc = new RTCPeerConnection({ iceServers: stun.length ? [{ urls: stun }] : [] });
   const dc = pc.createDataChannel('dl', { ordered: true });
-  const s = { id: device.id, pc, dc, emit, state: 'pairing', lastRx: 0, offerSdp: null, phonePk: null, ended: false, cleanup: [] };
+  const s = { id: device.id, pc, dc, emit, state: 'pairing', lastRx: 0, offerSdp: null, phonePk: device.phonePk || null, ended: false, cleanup: [], onEnd: null };
   sessions.set(device.id, s);
   emit(s.id, 'state', { state: 'pairing' });
 
@@ -63,12 +69,18 @@ export async function startPairing(device, stun, emit) {
   await waitIce(pc);
   if (s.ended) throw new Error('Cancelled');
   s.offerSdp = pc.localDescription.sdp;
+  return s;
+}
+
+/** Creates the offer code (string) for QR/paste. Manual pairing path. */
+export async function startPairing(device, stun, emit) {
+  const s = await buildOffer(device, stun, emit);
   const ts = Date.now(), site = location.host || 'local';
   const sig = await C.sign(device.key, ['DLOFFER', ts, site, s.offerSdp].join('\n'));
   return C.pack({ v: 1, k: 'offer', pk: C.pubRaw(device.key), ts, site, sig, sdp: s.offerSdp });
 }
 
-/** Verifies the phone's signed answer and applies it. Returns the check code. */
+/** Verifies the phone's signed answer and applies it. Returns the check code. Manual pairing path. */
 export async function acceptAnswer(device, text) {
   const s = sessions.get(device.id);
   if (!s || s.state !== 'pairing' || !s.offerSdp) throw new Error('No pairing in progress. Close this window and start again.');
@@ -91,3 +103,76 @@ export function disconnect(id) {
   send(s, { t: 'bye', reason: 'user' });
   setTimeout(() => end(s, 'disconnected by you'), 150);
 }
+
+// ---------------------------------------------------------------------------
+// Relay: fully automatic reconnection for already-paired devices, no clicks.
+// Topic namespace is derived from BOTH public keys, so it is unguessable by
+// anyone who hasn't seen a completed pairing, and unique to this one pairing.
+// ---------------------------------------------------------------------------
+let mqtt = null, relayWanted = false;
+const watchers = new Map(); // deviceId -> { device, stun, emit, offering, retryTimer }
+
+export function pairTopic(sitePk, phonePk) { return 'dlv1/' + sitePk.slice(0, 8) + phonePk.slice(0, 8); }
+async function pairId(sitePk, phonePk) { return (await C.sha256hex(sitePk + '|' + phonePk)).slice(0, 24); }
+
+function ensureMqtt() {
+  if (mqtt) return mqtt;
+  mqtt = new MqttClient(RELAY_URL, 'dlweb-' + Math.random().toString(36).slice(2, 10));
+  mqtt.addEventListener('online', () => watchers.forEach(w => subscribeFor(w)));
+  mqtt.addEventListener('message', e => handleRelayMsg(e.detail));
+  mqtt.connect();
+  return mqtt;
+}
+
+async function subscribeFor(w) {
+  const id = await pairId(C.pubRaw(w.device.key), w.device.phonePk);
+  w.topicAnswer = 'dl/' + id + '/answer';
+  mqtt.subscribe(w.topicAnswer);
+  offerNow(w);
+}
+
+async function offerNow(w) {
+  if (!relayWanted || w.offering || sessions.get(w.device.id)?.state === 'online') return;
+  w.offering = true;
+  try {
+    const s = await buildOffer(w.device, w.stun, w.emit);
+    s.onEnd = () => { w.offering = false; if (relayWanted) w.retryTimer = setTimeout(() => offerNow(w), RETRY_MS); };
+    const ts = Date.now(), site = location.host || 'local';
+    const sig = await C.sign(w.device.key, ['DLOFFER', ts, site, s.offerSdp].join('\n'));
+    const packed = await C.pack({ v: 1, k: 'offer', pk: C.pubRaw(w.device.key), ts, site, sig, sdp: s.offerSdp });
+    const id = await pairId(C.pubRaw(w.device.key), w.device.phonePk);
+    mqtt.publish('dl/' + id + '/offer', packed, true);
+  } catch { w.offering = false; if (relayWanted) w.retryTimer = setTimeout(() => offerNow(w), RETRY_MS); }
+}
+
+async function handleRelayMsg({ topic, payload }) {
+  for (const w of watchers.values()) {
+    if (topic !== w.topicAnswer) continue;
+    const s = sessions.get(w.device.id);
+    if (!s || s.state !== 'pairing' || !payload) continue;
+    try {
+      const a = await C.unpack(payload);
+      if (a.v !== 1 || a.k !== 'answer' || a.pk !== w.device.phonePk) continue;
+      const ok = await C.verify(a.pk, a.sig, ['DLANSWER', await C.sha256hex(s.offerSdp), a.sdp].join('\n'));
+      if (!ok) continue;
+      await s.pc.setRemoteDescription({ type: 'answer', sdp: a.sdp });
+      w.offering = false;
+    } catch { /* malformed or stale retained message: ignore */ }
+  }
+}
+
+/** Starts (or updates) automatic background reconnection for one already-paired device. */
+export function watch(device, stun, emit) {
+  relayWanted = true;
+  let w = watchers.get(device.id);
+  if (!w) { w = { device, stun, emit, offering: false, topicAnswer: null, retryTimer: null }; watchers.set(device.id, w); }
+  else { w.device = device; w.stun = stun; }
+  ensureMqtt();
+  if (mqtt.alive) subscribeFor(w);
+}
+export function unwatch(id) {
+  const w = watchers.get(id); if (!w) return;
+  clearTimeout(w.retryTimer); watchers.delete(id);
+  const s = sessions.get(id); if (s && s.state !== 'online') end(s, 'auto-reconnect stopped');
+}
+export function stopRelay() { relayWanted = false; watchers.forEach((w, id) => unwatch(id)); if (mqtt) { mqtt.close(); mqtt = null; } }
