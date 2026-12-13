@@ -27,6 +27,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -122,9 +123,10 @@ fun Home() {
     LaunchedEffect(ui) { sites = store.sites() }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    var rememberLocationChoice by remember { mutableStateOf(true) }
     val locationPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-        if (results.values.any { it }) SessionService.command(ctx, SessionService.ACTION_TRACK_APPROVE)
-        else SessionService.command(ctx, SessionService.ACTION_TRACK_DENY)
+        val action = if (rememberLocationChoice) SessionService.ACTION_TRACK_APPROVE else SessionService.ACTION_TRACK_APPROVE_ONCE
+        if (results.values.any { it }) SessionService.command(ctx, action) else SessionService.command(ctx, SessionService.ACTION_TRACK_DENY)
     }
     val notifOk = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -236,11 +238,20 @@ fun Home() {
         Text("Paired websites", fontWeight = FontWeight.Bold)
         if (sites.isEmpty()) Text("None yet.")
         sites.forEach { s ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(s.label); Text("Key ${Crypto.fp(s.pk)}", style = MaterialTheme.typography.bodySmall)
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(s.label); Text("Key ${Crypto.fp(s.pk)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton({ revokeTarget = s }) { Text("Revoke access", color = Color(0xFFC0392B)) }
                 }
-                TextButton({ revokeTarget = s }) { Text("Revoke access", color = Color(0xFFC0392B)) }
+                if (s.locationRemembered) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Location: remembered (won't ask again)", style = MaterialTheme.typography.bodySmall, color = Color(0xFF1B6EB9))
+                    TextButton({
+                        val i = android.content.Intent(ctx, SessionService::class.java).setAction(SessionService.ACTION_RESET_LOCATION_MEMORY).putExtra("pk", s.pk)
+                        ctx.startService(i); sites = store.sites()
+                    }) { Text("Reset") }
+                }
             }
         }
         OutlinedButton({ showStun = true }, Modifier.fillMaxWidth()) { Text("STUN servers (${store.stun.size})") }
@@ -273,12 +284,20 @@ fun Home() {
         AlertDialog(
             onDismissRequest = { }, // no outside-tap dismiss: this is a sensitive request, require an explicit choice
             title = { Text("Share your location?") },
-            text = { Text("$site is asking to see this phone's live location. It will stay visible on screen and in the notification until you stop it, and you can stop it at any time.") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("$site is asking to see this phone's live location. It will stay visible on screen and in the notification until you stop it, and you can stop it at any time.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(rememberLocationChoice, { rememberLocationChoice = it })
+                        Text("Remember my choice for this site (don't ask again until I reset it)")
+                    }
+                }
+            },
             confirmButton = {
                 TextButton({
                     val fineOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                     val coarseOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                    if (fineOk || coarseOk) SessionService.command(ctx, SessionService.ACTION_TRACK_APPROVE)
+                    if (fineOk || coarseOk) SessionService.command(ctx, if (rememberLocationChoice) SessionService.ACTION_TRACK_APPROVE else SessionService.ACTION_TRACK_APPROVE_ONCE)
                     else locationPerm.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
                 }) { Text("Share location") }
             },

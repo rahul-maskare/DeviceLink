@@ -72,6 +72,8 @@ class SessionService : Service() {
         const val ACTION_REVOKE = "app.devicelink.REVOKE"
         const val ACTION_RING_STOP = "app.devicelink.RING_STOP"
         const val ACTION_TRACK_APPROVE = "app.devicelink.TRACK_APPROVE"
+        const val ACTION_TRACK_APPROVE_ONCE = "app.devicelink.TRACK_APPROVE_ONCE"
+        const val ACTION_RESET_LOCATION_MEMORY = "app.devicelink.RESET_LOCATION_MEMORY"
         const val ACTION_TRACK_DENY = "app.devicelink.TRACK_DENY"
         const val ACTION_TRACK_STOP_LOCAL = "app.devicelink.TRACK_STOP_LOCAL"
         private const val CH = "session"
@@ -165,7 +167,9 @@ class SessionService : Service() {
                 else end("Emergency disconnect. The next connection needs your approval again.", JSONObject().put("t", "bye").put("reason", "emergency"), resume = false)
             }
             ACTION_RING_STOP -> { ring.stop(); Bus.ringing.value = false; send(JSONObject().put("t", "ring-stopped").put("reason", "phone")) }
-            ACTION_TRACK_APPROVE -> approveTrack()
+            ACTION_TRACK_APPROVE -> approveTrack(remember = true)
+            ACTION_TRACK_APPROVE_ONCE -> approveTrack(remember = false)
+            ACTION_RESET_LOCATION_MEMORY -> { val pk = i?.getStringExtra("pk"); store.find(pk ?: "")?.let { store.put(it.copy(locationRemembered = false)) } }
             ACTION_TRACK_DENY -> { pendingTrackId?.let { send(JSONObject().put("t", "track-denied").put("id", it)) }; pendingTrackId = null; Bus.trackRequest.value = null }
             ACTION_TRACK_STOP_LOCAL -> stopTracking("phone")
             ACTION_REVOKE -> {
@@ -417,7 +421,12 @@ class SessionService : Service() {
             }
             "ring" -> { if (ring.start()) { Bus.ringing.value = true; send(JSONObject().put("t", "ring-ack").put("id", m.optString("id"))) } }
             "ring-stop" -> { ring.stop(); Bus.ringing.value = false; send(JSONObject().put("t", "ring-stopped").put("reason", "site")) }
-            "track-request" -> { pendingTrackId = m.optString("id"); Bus.trackRequest.value = siteLabel }
+            "track-request" -> {
+                val id = m.optString("id")
+                val remembered = store.find(sitePk)?.locationRemembered == true
+                if (remembered) { pendingTrackId = id; approveTrack(remember = true) }
+                else { pendingTrackId = id; Bus.trackRequest.value = siteLabel }
+            }
             "track-stop" -> stopTracking("site")
         }
     }
@@ -437,9 +446,10 @@ class SessionService : Service() {
     }
 
     // ---------- Part 4: live location ----------
-    private fun approveTrack() {
+    private fun approveTrack(remember: Boolean) {
         val id = pendingTrackId ?: return
         Bus.trackRequest.value = null
+        if (remember) store.find(sitePk)?.let { store.put(it.copy(locationRemembered = true)) }
         val tracker = LocationTracker(this) { lat, lng, acc ->
             send(JSONObject().put("t", "location").put("lat", lat).put("lng", lng).put("accuracy", acc).put("ts", System.currentTimeMillis()))
         }

@@ -42,6 +42,8 @@
 
     <section id="view-settings" hidden>
       <h2>Settings</h2>
+      <h3>Relay connection (used for automatic reconnect)</h3>
+      <p id="relayDiag" class="muted">Checking…</p>
       <h3>STUN servers</h3>
       <p class="muted">One per line (stun:host:port). STUN helps two devices on different networks find each other. Leave the list empty to connect on the same Wi-Fi only.</p>
       <textarea id="stunText" rows="4" spellcheck="false"></textarea>
@@ -80,6 +82,17 @@
   </div>
   <div id="sas" class="sas" hidden>Check code <b id="sasCode"></b>. It must be identical on the phone.</div>
   <p id="pairStatus" class="status" role="status"></p>
+</dialog>
+<dialog id="detailsDlg" class="detailsdlg">
+  <div class="dlg-head"><h2 id="detailsTitle">Device</h2><button id="detailsClose" class="icon" aria-label="Close">✕</button></div>
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="status">Status</button>
+    <button class="tab" data-tab="notify">Notifications</button>
+    <button class="tab" data-tab="ring">Ring</button>
+    <button class="tab" data-tab="location">Location</button>
+    <button class="tab" data-tab="activity">Activity</button>
+  </div>
+  <div id="detailsBody" class="detailsbody"></div>
 </dialog>
 <div id="toast" role="status"></div>
 

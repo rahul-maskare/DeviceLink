@@ -7,7 +7,9 @@ import { MqttClient } from './mqtt.js';
 import { Backoff } from './backoff.js';
 
 export const DEFAULT_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
-export const RELAY_URL = 'wss://broker.emqx.io:8084/mqtt';
+// Two independent free public brokers, tried in order with automatic failover (see mqtt.js). A
+// single public test broker going down or rate-limiting is a real risk — this is the fix for it.
+export const RELAY_URLS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
 const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000, OFFER_TIMEOUT_MS = 20000;
 const sessions = new Map();
 
@@ -130,7 +132,7 @@ async function pairId(sitePk, phonePk) { return (await C.sha256hex(sitePk + '|' 
 
 function ensureMqtt() {
   if (mqtt) return mqtt;
-  mqtt = new MqttClient(RELAY_URL, 'dlweb-' + Math.random().toString(36).slice(2, 10));
+  mqtt = new MqttClient(RELAY_URLS, 'dlweb-' + Math.random().toString(36).slice(2, 10));
   mqtt.addEventListener('online', () => watchers.forEach(w => subscribeFor(w)));
   mqtt.addEventListener('message', e => handleRelayMsg(e.detail));
   mqtt.connect();
@@ -260,7 +262,7 @@ const codeWatchers = new Map(); // deviceId -> { code, timer }
 
 function ensureSharedMqtt() {
   if (mqttShared) return mqttShared;
-  mqttShared = new MqttClient(RELAY_URL, 'dlweb-' + Math.random().toString(36).slice(2, 10));
+  mqttShared = new MqttClient(RELAY_URLS, 'dlweb-' + Math.random().toString(36).slice(2, 10));
   mqttShared.addEventListener('message', e => onSharedMsg(e.detail));
   mqttShared.connect();
   return mqttShared;
@@ -309,4 +311,10 @@ async function onSharedMsg({ topic, payload }) {
       s.emit(s.id, 'code-paired', { sas: await C.sas(s.sitePk, a.pk) });
     } catch { /* malformed: ignore, keep waiting */ }
   }
+}
+
+/** Read-only relay diagnostics for the UI: is it connected, and what was the last error (if any). */
+export function relayStatus() {
+  if (!mqtt) return { alive: false, url: null, lastError: null };
+  return { alive: mqtt.alive, url: mqtt.url, lastError: mqtt.lastError };
 }

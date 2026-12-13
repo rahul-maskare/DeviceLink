@@ -96,7 +96,11 @@ class LocationTracker(private val ctx: Context, private val onFix: (lat: Double,
         val coarse = ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!fine && !coarse) return false
         lm = ctx.getSystemService(LocationManager::class.java)
+        // Precision priority: FUSED (GPS+network+sensors combined, Android 12+) > GPS alone > network.
+        // Never silently settle for coarse network location when the user granted fine permission.
+        val fusedAvailable = Build.VERSION.SDK_INT >= 31 && lm?.allProviders?.contains(LocationManager.FUSED_PROVIDER) == true
         val provider = when {
+            fine && fusedAvailable && lm?.isProviderEnabled(LocationManager.FUSED_PROVIDER) == true -> LocationManager.FUSED_PROVIDER
             fine && lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true -> LocationManager.GPS_PROVIDER
             lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true -> LocationManager.NETWORK_PROVIDER
             else -> return false
@@ -109,7 +113,7 @@ class LocationTracker(private val ctx: Context, private val onFix: (lat: Double,
         }
         listener = l
         try {
-            lm?.requestLocationUpdates(provider, 5000L, 0f, l, Looper.getMainLooper())
+            lm?.requestLocationUpdates(provider, 3000L, 0f, l, Looper.getMainLooper())
             lm?.getLastKnownLocation(provider)?.let { onFix(it.latitude, it.longitude, it.accuracy) }
         } catch (_: SecurityException) { return false }
         active = true

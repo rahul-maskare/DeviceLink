@@ -1,109 +1,94 @@
-# DeviceLink — Parts 1–4 (pairing, auto-reconnect, status, notifications/ring, location)
+# DeviceLink — Parts 1–4
 
 Live site: https://rahul-maskare.github.io/DeviceLink/
 
-## What changed in this update
+## IMPORTANT: if your deployed site still shows "NOT BUILT YET" for Parts 2-4
+That means the site is still running OLDER code. Pushing this zip's contents to
+your repo's `main` branch and letting the "Deploy website" Action run is what
+makes any of this take effect — nothing changes on the live site until that
+push happens. Same for the APK: run the "Build APK" Action again afterward.
 
-### 1. Connection system — root cause found and fixed
-**The actual bug:** in the auto-reconnect relay code, once the website published an
-offer, nothing ever timed out if the phone never answered. The session sat in
-`'pairing'` state permanently — which is exactly why the UI could get stuck on
-"Connecting…" forever, why refresh/reopen looked like it "didn't reconnect" (it was
-still silently waiting on the very first dead attempt), and why nothing ever retried.
+## This update: a second real relay bug found and fixed, plus your other requests
 
-**The fix** (`web/js/session.js`, `web/js/backoff.js`):
-- Every offer attempt now has a 20-second watchdog. If no valid answer arrives, it
-  ends cleanly with a real reason and schedules a retry with increasing backoff
-  (`Backoff` class, capped, jittered) — never a fixed infinite wait, never silent.
-- **Force reconnect now** is a new `forceReconnect()` function that properly cancels
-  any stale/in-flight attempt (via a cancellation flag checked at every resumption
-  point — see below), forces the relay socket itself to reconnect immediately
-  instead of waiting out its own backoff, and starts exactly one fresh attempt.
-- **A genuine overlap bug was found and fixed during testing**: calling
-  `forceReconnect()` while a previous attempt was still mid-flight (awaiting crypto
-  signing or the MQTT publish) used to leave that old attempt's retry loop running
-  independently, orphaned, fighting the new one — visible as a rapid "restarted"
-  ping-pong. Fixed with a `cancelled` flag on each watcher, checked after every
-  `await` inside `offerNow()`, so a superseded attempt quietly stops instead of
-  continuing to run.
-- The website UI now shows "Retrying soon…" with a real countdown instead of a bare
-  "Connecting…" that never changes.
+### 1. Connection reliability — a genuine second root-cause bug found
+The previous update added a 20s timeout/retry (fixing the "stuck on Connecting
+forever" bug). Testing *that* fix for real exposed a **second, separate bug**:
+calling `forceReconnect()` — or even an ordinary network drop — could close the
+previous WebSocket in a way that re-fired its *own* stale `onclose` handler,
+which called the reconnect logic a second time and corrupted which broker it
+tried next, sometimes looping back to a broken connection. Fixed by detaching
+the old socket's event handlers before closing it. **Also added:** a second,
+independent free public MQTT broker (`broker.hivemq.com`) with automatic
+failover if the first one is slow or unreachable — relying on exactly one
+public test broker was a real fragility risk — plus a live "Relay connection"
+status line in Settings so a failure is visible instead of silent.
 
-### 2. Parts 2, 3, 4 — implemented
-All of these run over the same already-connected, encrypted DataChannel — no new
-servers, no new permissions beyond what each feature needs.
+If your site is still stuck after deploying this and confirming the "Relay
+connection" line in Settings shows it's connected, that would point to
+something specific to your network (e.g. a firewall blocking WebSocket ports
+8083/8084/8884) — tell me exactly what that Settings line says and I can
+narrow it down further.
 
-- **Part 2 (status/info):** the phone sends battery %, charging state, network type
-  and Wi-Fi SSID, storage used, model/Android version, and its current permission
-  state every 30 seconds while connected. The website's device card has a
-  **Details** panel showing all of this, plus a local activity/connection history
-  (paired, connected, disconnected, notifications sent, ring events, tracking
-  events) kept in `localStorage`, capped at 150 entries per device.
-- **Part 3 (notifications + ring):** a composer (title, message, Normal/Important)
-  on the website sends a notification shown on the phone, with a delivery
-  acknowledgment and history. **Ring phone** plays the phone's alarm sound at max
-  volume (restoring the original volume afterward) with a persistent, visible
-  notification and an on-screen **STOP**, stoppable from either side.
-- **Part 4 (live location, on-demand):** **Track location** on the website sends a
-  request; the phone always shows an approval dialog first — no auto-grant, ever —
-  requesting the OS location permission if it hasn't been granted yet. Once
-  approved, it starts a `location`-typed foreground service, with a visible
-  on-phone indicator and its own Stop button, and streams fixes to the website,
-  shown on a Leaflet + OpenStreetMap map (vendored locally, no CDN dependency).
-  Stopping from either side ends it and clears the indicator.
+### 2. Location: asks once, not every time (your choice, remembered)
+The phone's approval dialog now has a **"Remember my choice for this site"**
+checkbox, checked by default. Approve once with it checked, and that site can
+request your location again without asking — until you tap **Reset** next to
+that site in the app, which makes it ask again. Tracking now also prefers the
+most precise provider available: Android's FUSED provider (GPS + network +
+sensors combined, Android 12+) first, then GPS, then network — never silently
+settling for coarse location when you granted fine permission.
+
+### 3. Website UI: Details are now a popup, with separate tabbed sections
+Clicking **Details** on a device card now opens a modal popup (matching the
+pairing dialog's style) with five separate tabs — **Status**, **Notifications**,
+**Ring**, **Location**, **Activity** — instead of one long inline panel.
+
+### 4. Map hardening
+Still Leaflet + OpenStreetMap (free, no API key, no account, vendored locally
+— no CDN dependency to go down). Hardened the init sequence: it now waits for
+the popup to actually be laid out before measuring the map container (a
+`<dialog>` only has real dimensions once open), retries sizing several times
+over the first second, and shows a visible error message if the tile server
+is unreachable instead of a silently blank box.
 
 ## Honest test results
+**107 automated tests pass** across 11 files. This round's testing again found
+real bugs before you would have hit them in production:
+- The relay double-failover bug above (`tests/mqtt-failover.test.mjs`).
+- Several of my own test *fixtures* had gaps (a fake WebSocket that never fired
+  `onopen`, a fake tile layer missing `.on()`, jsdom needing
+  `pretendToBeVisual` for `requestAnimationFrame`) — each one surfaced as a
+  clear failure, was diagnosed by reading the actual code rather than guessing,
+  and fixed in the test, not papered over.
 
-**58 automated tests pass** across 10 files, run in plain Node — including, notably,
-tests that **found two real bugs before you would have hit them**:
-1. The disabled-button logic (`disabled: cond ? null : 'disabled'`) silently always
-   disabled the button, because the shared `h()` DOM helper didn't skip `null`
-   attributes. Fixed, and now covered by a real-DOM (jsdom) regression test.
-2. The overlapping-reconnect-attempts bug described above, caught by a real
-   integration test that drives `forceReconnect()` against a fake relay and fake
-   WebRTC stack and watches the actual timing over ~23 real seconds.
-
-Run them (one test needs jsdom — run `npm install` once first; the other nine need nothing):
 ```bash
-npm install   # only needed for tests/details.test.mjs (jsdom)
-node tests/backoff.test.mjs            # retry/backoff math
-node tests/reconnect-logic.test.mjs    # the stuck-forever bug, proven fixed (~23s)
-node tests/force-reconnect.test.mjs    # no duplicate/overlapping attempts (~23s)
-node tests/details.test.mjs            # Parts 2-4 UI, real DOM (jsdom)
-node tests/protocol-contract.test.mjs  # web <-> phone message field names match
+npm install                            # once, for jsdom (tests/details.test.mjs only)
+node tests/mqtt-failover.test.mjs      # the new relay bug, proven fixed
+node tests/details.test.mjs            # popup/tabs UI, real DOM
+node tests/protocol-contract.test.mjs  # web <-> phone message fields match
+node tests/backoff.test.mjs tests/reconnect-logic.test.mjs tests/force-reconnect.test.mjs
 node tests/codec.test.mjs tests/interop.test.mjs tests/mqtt.test.mjs tests/relay.test.mjs tests/code-pairing.test.mjs
 ```
 
-**What is NOT tested here, honestly:** this sandbox has no Android SDK and no
-access to the live public relay (`broker.emqx.io`), so the actual Kotlin compile
-and a real end-to-end connection between a real browser and a real phone have not
-been run. Every Kotlin file's braces/parens were re-verified balanced (a bug in my
-own checker script falsely flagged one file over a Kotlin char-literal edge case —
-caught and fixed in the checker, not the source). Please run the manual test
-checklist below on real devices and tell me what you see; if the Actions build
-fails, send me the log.
+**Still not testable here, honestly:** no Android SDK and no access to the live
+brokers in this sandbox, so the Kotlin compile and a real phone-to-browser
+connection haven't run. All 7 Kotlin files' braces/parens were re-verified
+balanced by hand after every edit.
 
-## Manual test checklist (please run these on your two real devices)
-- [ ] Pair a phone (QR or code) — should still work exactly as before.
-- [ ] Refresh the website while connected — should drop and then reconnect within
-      a few seconds with no clicks.
-- [ ] Close the browser tab, reopen it later — same: reconnects automatically.
-- [ ] Turn off the phone's Wi-Fi/data for 30s, turn it back on — should recover on
-      its own within the retry window (watch the badge go Online → Retrying →
-      Online).
-- [ ] Click **Force reconnect now** — should work and not get stuck.
-- [ ] Close the phone app entirely — the website should show "Retrying soon…",
-      never a frozen "Connecting…", and never crash.
-- [ ] Open a device's **Details** panel — battery/network/storage/model/permissions
-      should appear within ~30s of connecting.
-- [ ] Send a notification — should appear on the phone almost immediately, with
-      delivery shown in the history.
-- [ ] Tap **Ring phone** — phone should ring at max volume with a visible STOP;
-      stopping from either side should work and restore the original volume.
-- [ ] Tap **Track location** — phone must show an approval dialog (never silent);
-      approving should show a live-updating marker on the website's map; Stop
-      should work from either side.
+## Manual test checklist (please run on your real devices after deploying)
+- [ ] Confirm the Features tab now shows Parts 2-4 as IMPLEMENTED (if it still
+      says NOT BUILT YET, the deploy didn't take — see the note at the top).
+- [ ] Settings → "Relay connection" shows "Connected to wss://...".
+- [ ] Refresh the site while connected → reconnects within a few seconds.
+- [ ] Close/reopen the tab later → reconnects with no clicks.
+- [ ] Force reconnect now → works, no stuck state.
+- [ ] Tap Details → popup opens with 5 tabs; switching tabs works.
+- [ ] Send a notification → arrives on the phone; shows delivered in Activity.
+- [ ] Ring phone → rings at max volume with visible STOP on both sides.
+- [ ] Track location → phone shows the approval dialog with the Remember
+      checkbox; approve once, Stop, then request again — should NOT ask again.
+      Tap Reset on the phone, request again — should ask again.
+- [ ] The live map in the Location tab shows a moving marker with real tiles.
 
 ## Deploy
-Same as before: push to `main`, Actions → Build APK → install. See `android/`
-for the Studio project if you'd rather build locally.
+`git add . && git commit -m "..." && git push`, then Actions → Build APK.

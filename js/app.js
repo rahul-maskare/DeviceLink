@@ -78,8 +78,7 @@ function render() {
           : h('button', { class: 'primary', onclick: () => openPair(d) }, 'Pair'),
         h('button', { onclick: () => rename(d) }, 'Rename'),
         h('button', { class: 'danger', onclick: () => remove(d) }, 'Remove'),
-        d.phonePk ? h('button', { onclick: () => D.toggle(d.id) }, D.isOpen(d.id) ? 'Hide details' : 'Details') : null));
-    if (D.isOpen(d.id)) card.append(D.panel(d, st === 'online'));
+        d.phonePk ? h('button', { onclick: () => openDetails(d) }, 'Details') : null));
     grid.append(card);
   }
 }
@@ -237,12 +236,38 @@ function syncWatchers() {
   }
 }
 
-D.onDetailsChange(() => render());
+D.onDetailsChange(() => { renderDetailsBody(); render(); });
+
+function currentOnline(id) { return S.get(id)?.state === 'online'; }
+function renderDetailsBody() {
+  const id = D.currentDeviceId(); if (!id) return;
+  const d = devices.find(x => x.id === id); if (!d) return;
+  document.querySelectorAll('#detailsDlg .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === D.getTab()));
+  const body = $('#detailsBody'); body.replaceChildren(D.tabContent(d, currentOnline(id), D.getTab()));
+}
+function openDetails(d) {
+  D.openFor(d.id);
+  $('#detailsTitle').textContent = d.name;
+  renderDetailsBody();
+  if (!$('#detailsDlg').open) $('#detailsDlg').showModal();
+}
+document.querySelectorAll('#detailsDlg .tab').forEach(b => b.onclick = () => { D.setTab(b.dataset.tab); renderDetailsBody(); });
+$('#detailsClose').onclick = () => $('#detailsDlg').close();
+$('#detailsDlg').addEventListener('close', () => { D.destroyMap(D.currentDeviceId()); D.close(); });
+// live tabs (status/location) refresh on their own timer even with no new message, so "time ago" etc. stay current
+setInterval(() => { if (D.currentDeviceId() && ['status', 'location'].includes(D.getTab())) renderDetailsBody(); }, 5000);
 
 // ---------- boot ----------
 applyTheme(); render();
 syncWatchers();
 setInterval(render, 30000);
+setInterval(() => {
+  const r = S.relayStatus();
+  const el = $('#relayDiag');
+  if (!el) return;
+  el.textContent = r.alive ? 'Connected to ' + r.url : (r.lastError ? 'Not connected — ' + r.lastError + (r.url ? ' (trying ' + r.url + ' next)' : '') : 'Connecting…');
+  el.style.color = r.alive ? 'var(--ok)' : (r.lastError ? 'var(--bad)' : 'var(--mute)');
+}, 2000);
 const missing = !window.isSecureContext || !crypto.subtle ? 'This page needs HTTPS (or localhost) for its crypto. Open it from github.io or a local server.'
   : typeof CompressionStream === 'undefined' || typeof RTCPeerConnection === 'undefined' ? 'This browser lacks WebRTC or CompressionStream. Use a current Chrome, Edge, Firefox or Safari.' : '';
 if (missing) { const b = $('#banner'); b.textContent = missing; b.hidden = false; $('#addBtn').disabled = true; }

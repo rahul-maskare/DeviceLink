@@ -40,35 +40,35 @@ export function onDetailsChange(fn) { onChange = fn; }
 
 /** Called by app.js for every 'msg' event (any app-level payload the phone sent). */
 export function handleDeviceMessage(device, m) {
-  const L = liveFor(device.id);
+  const live = liveFor(device.id);
   switch (m.t) {
     case 'status':
-      L.status = m;
+      live.status = m;
       break;
     case 'notify-ack':
       pushHistory(device.id, { kind: 'notify-ack', detail: { id: m.id } });
       break;
     case 'ring-ack':
-      L.ringing = true;
+      live.ringing = true;
       break;
     case 'ring-stopped':
-      L.ringing = false;
+      live.ringing = false;
       pushHistory(device.id, { kind: 'ring-stopped', detail: { reason: m.reason || 'stopped' } });
       break;
     case 'track-approved':
-      L.tracking = { state: 'active', lat: null, lng: null, accuracy: null, ts: Date.now() };
+      live.tracking = { state: 'active', lat: null, lng: null, accuracy: null, ts: Date.now() };
       pushHistory(device.id, { kind: 'track', detail: { state: 'approved' } });
       break;
     case 'track-denied':
-      L.tracking = { state: 'denied' };
+      live.tracking = { state: 'denied' };
       pushHistory(device.id, { kind: 'track', detail: { state: 'denied' } });
       break;
     case 'location':
-      if (L.tracking) L.tracking = { state: 'active', lat: m.lat, lng: m.lng, accuracy: m.accuracy, ts: m.ts || Date.now() };
+      if (live.tracking) live.tracking = { state: 'active', lat: m.lat, lng: m.lng, accuracy: m.accuracy, ts: m.ts || Date.now() };
       break;
     case 'track-stopped':
-      if (L.tracking) pushHistory(device.id, { kind: 'track', detail: { state: 'stopped', reason: m.reason } });
-      L.tracking = null;
+      if (live.tracking) pushHistory(device.id, { kind: 'track', detail: { state: 'stopped', reason: m.reason } });
+      live.tracking = null;
       break;
     default: return;
   }
@@ -77,7 +77,7 @@ export function handleDeviceMessage(device, m) {
 
 export function onConnectionEvent(deviceId, kind, detail) {
   pushHistory(deviceId, { kind, detail });
-  if (kind === 'offline') { const L = liveFor(deviceId); L.status = null; L.tracking = null; L.ringing = false; }
+  if (kind === 'offline') { const live = liveFor(deviceId); live.status = null; live.tracking = null; live.ringing = false; }
   onChange(deviceId);
 }
 
@@ -90,8 +90,8 @@ export function toggle(id) { openPanels.has(id) ? openPanels.delete(id) : openPa
 
 function permRow(label, ok) { return h('span', { class: 'permpill ' + (ok ? 'ok' : 'no') }, (ok ? '✓ ' : '✗ ') + label); }
 
-function statusCard(device, L) {
-  const s = L.status;
+function statusCard(device, live) {
+  const s = live.status;
   if (!s) return h('p', { class: 'muted' }, 'No status received yet. Status updates arrive automatically every 30s while online.');
   const storagePct = s.storageTotalGB ? Math.round(100 * (1 - s.storageFreeGB / s.storageTotalGB)) : null;
   return h('div', { class: 'statusgrid' },
@@ -137,20 +137,20 @@ function notifyPanel(device, canSend) {
       }, 'Send')));
 }
 
-function ringPanel(device, canSend, L) {
+function ringPanel(device, canSend, live) {
   return h('div', { class: 'subsection' },
     h('h4', {}, 'Ring phone'),
-    L.ringing
+    live.ringing
       ? h('div', { class: 'row' }, h('span', { class: 'badge online' }, '🔊 Ringing'), h('button', { class: 'danger', onclick: () => { S.sendTo(device.id, { t: 'ring-stop' }); } }, 'Stop ringing'))
       : h('button', { disabled: canSend ? null : 'disabled', onclick: () => { const id = uid(); if (S.sendTo(device.id, { t: 'ring', id })) pushHistory(device.id, { kind: 'ring-sent', detail: {} }); onChange(device.id); } }, 'Ring at max volume'));
 }
 
 let mapInstances = new Map(); // deviceId -> {map, marker}
-function trackPanel(device, canSend, L) {
-  const t = L.tracking;
+function trackPanel(device, canSend, live) {
+  const t = live.tracking;
   const box = h('div', { class: 'subsection' }, h('h4', {}, 'Live location'));
   if (!t) {
-    box.append(h('button', { disabled: canSend ? null : 'disabled', onclick: () => { S.sendTo(device.id, { t: 'track-request', id: uid() }); L.tracking = { state: 'requested' }; onChange(device.id); } }, 'Track location'));
+    box.append(h('button', { disabled: canSend ? null : 'disabled', onclick: () => { S.sendTo(device.id, { t: 'track-request', id: uid() }); live.tracking = { state: 'requested' }; onChange(device.id); } }, 'Track location'));
     return box;
   }
   if (t.state === 'requested') { box.append(h('p', { class: 'muted' }, 'Waiting for approval on the phone…')); return box; }
@@ -162,28 +162,54 @@ function trackPanel(device, canSend, L) {
       h('button', { class: 'danger', onclick: () => { S.sendTo(device.id, { t: 'track-stop' }); } }, 'Stop')),
     h('div', { id: mapId, class: 'leafmap' })
   );
-  queueMicrotask(() => renderMap(device.id, mapId, t));
+  // requestAnimationFrame (not queueMicrotask): the map container needs an actual layout pass — it
+  // sits inside a <dialog> that may only just have become visible — before Leaflet can measure it.
+  requestAnimationFrame(() => requestAnimationFrame(() => renderMap(device.id, mapId, t)));
   return box;
 }
 function renderMap(deviceId, mapId, t) {
-  const el = document.getElementById(mapId); if (!el || typeof L === 'undefined') return;
+  const el = document.getElementById(mapId);
+  if (!el) return; // popup was closed / tab switched away before this frame ran — nothing to do
+  if (typeof L === 'undefined') { el.textContent = 'Map library failed to load (js/vendor/leaflet.js missing or blocked).'; return; }
   let inst = mapInstances.get(deviceId);
   if (!inst) {
     const map = L.map(el, { attributionControl: true }).setView([t.lat || 0, t.lng || 0], 16);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' }).addTo(map);
+    // Free, no-API-key tile source (OpenStreetMap's own tile server). If it's ever blocked or down,
+    // show a visible message instead of a silently blank grey box.
+    const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' }).addTo(map);
+    let tileErrorShown = false;
+    tiles.on('tileerror', () => { if (!tileErrorShown) { tileErrorShown = true; el.insertAdjacentHTML('beforeend', '<div class="maperr">Map tiles failed to load — check your internet connection.</div>'); } });
     const marker = L.marker([t.lat || 0, t.lng || 0]).addTo(map);
     inst = { map, marker }; mapInstances.set(deviceId, inst);
+    // A freshly-created map, and especially one inside a <dialog>, often measures 0x0 on the very
+    // first frame; re-check its size a few times over the next second rather than once.
+    [0, 100, 300, 800].forEach(ms => setTimeout(() => inst.map.invalidateSize(), ms));
   }
-  if (t.lat != null) { inst.marker.setLatLng([t.lat, t.lng]); inst.map.setView([t.lat, t.lng]); setTimeout(() => inst.map.invalidateSize(), 50); }
+  if (t.lat != null) { inst.marker.setLatLng([t.lat, t.lng]); inst.map.setView([t.lat, t.lng]); inst.map.invalidateSize(); }
 }
 export function destroyMap(deviceId) { const inst = mapInstances.get(deviceId); if (inst) { inst.map.remove(); mapInstances.delete(deviceId); } }
 
 /** Builds the full expandable details panel element for one device card. */
-export function panel(device, isOnline) {
-  const L = liveFor(device.id);
-  return h('div', { class: 'details' },
-    h('h4', {}, 'Status'), statusCard(device, L),
-    notifyPanel(device, isOnline), ringPanel(device, isOnline, L), trackPanel(device, isOnline, L),
-    h('h4', {}, 'Activity'), historyList(device.id)
-  );
+// ---------------------------------------------------------------------------
+// Popup (modal) rendering: a single "Details" dialog per device, with tabs for
+// Status / Notifications / Ring / Location / Activity rather than one long
+// inline panel — each is its own clearly separated section.
+// ---------------------------------------------------------------------------
+let activeDeviceId = null, activeTab = 'status';
+export function currentDeviceId() { return activeDeviceId; }
+
+export function tabContent(device, isOnline, tab) {
+  const live = liveFor(device.id);
+  switch (tab) {
+    case 'status': return h('div', {}, statusCard(device, live));
+    case 'notify': return notifyPanel(device, isOnline);
+    case 'ring': return ringPanel(device, isOnline, live);
+    case 'location': return trackPanel(device, isOnline, live);
+    case 'activity': return historyList(device.id);
+    default: return h('div', {});
+  }
 }
+export function openFor(deviceId) { activeDeviceId = deviceId; activeTab = 'status'; }
+export function close() { activeDeviceId = null; }
+export function setTab(tab) { activeTab = tab; }
+export function getTab() { return activeTab; }

@@ -8,30 +8,56 @@ function str(s) { const b = [...new TextEncoder().encode(s)]; return [...u16(b.l
 function packet(type, flags, body) { return new Uint8Array([(type << 4) | flags, ...encLen(body.length), ...body]); }
 
 export class MqttClient extends EventTarget {
-  constructor(url, clientId) { super(); this.url = url; this.clientId = clientId; this.ws = null; this.alive = false; this.buf = new Uint8Array(0); this.subs = new Set(); this.closed = false; this._pid = 1; }
+  /** urls: a single broker URL, or an array to fail over across if one is unreachable. */
+  constructor(urls, clientId) {
+    super();
+    this.urls = Array.isArray(urls) ? urls : [urls];
+    this.clientId = clientId; this.ws = null; this.alive = false; this.buf = new Uint8Array(0);
+    this.subs = new Set(); this.closed = false; this._pid = 1; this._urlIndex = 0;
+    this.lastError = null;
+  }
+  get url() { return this.urls[this._urlIndex % this.urls.length]; }
 
   connect() {
     if (this.closed) return;
-    clearTimeout(this._reconnectTimer);
-    try { this.ws?.close(); } catch {} // defensive: never leave a previous socket's handlers racing a new one
-    this.ws = new WebSocket(this.url, 'mqtt');
+    clearTimeout(this._reconnectTimer); clearTimeout(this._connectTimeout);
+    // Detach the OLD socket's handlers before closing it: otherwise closing it can fire its own
+    // stale onclose, which calls _failoverAndRetry() a second time and double-advances the broker
+    // index (a real bug this exact sequence caught: it wrapped back to the broken broker).
+    if (this.ws) { this.ws.onopen = this.ws.onmessage = this.ws.onclose = this.ws.onerror = null; try { this.ws.close(); } catch {} }
+    const targetUrl = this.url;
+    this.ws = new WebSocket(targetUrl, 'mqtt');
     this.ws.binaryType = 'arraybuffer';
+    // If this broker doesn't even reach CONNACK within 6s, move on to the next one in the list
+    // rather than sitting on a half-open socket — a real gap when depending on public infra.
+    this._connectTimeout = setTimeout(() => {
+      if (!this.alive) { this.lastError = 'timed out connecting to ' + targetUrl; try { this.ws.close(); } catch {} this._failoverAndRetry(); }
+    }, 6000);
     this.ws.onopen = () => {
       const flags = 0x02; // clean session
       const body = [...str('MQTT'), 4, flags, ...u16(30), ...str(this.clientId)];
       this.ws.send(packet(T.CONNECT, 0, body));
     };
     this.ws.onmessage = e => this._feed(new Uint8Array(e.data));
-    this.ws.onclose = () => { this.alive = false; clearInterval(this._ping); if (!this.closed) this._reconnectTimer = setTimeout(() => this.connect(), 4000); this.dispatchEvent(new Event('offline')); };
-    this.ws.onerror = () => {};
+    this.ws.onclose = () => {
+      this.alive = false; clearInterval(this._ping); clearTimeout(this._connectTimeout);
+      if (!this.closed) this._failoverAndRetry();
+      this.dispatchEvent(new Event('offline'));
+    };
+    this.ws.onerror = () => { this.lastError = 'connection error on ' + targetUrl; };
   }
-  close() { this.closed = true; clearInterval(this._ping); try { this.ws?.send(packet(T.DISCONNECT, 0, [])); } catch {} try { this.ws?.close(); } catch {} }
+  _failoverAndRetry() {
+    if (this.closed) return;
+    this._urlIndex++; // try the next broker in the list next time (wraps around)
+    this._reconnectTimer = setTimeout(() => this.connect(), this.urls.length > 1 ? 1500 : 4000);
+  }
+  close() { this.closed = true; clearInterval(this._ping); clearTimeout(this._reconnectTimer); clearTimeout(this._connectTimeout); try { this.ws?.send(packet(T.DISCONNECT, 0, [])); } catch {} try { this.ws?.close(); } catch {} }
 
   /** Forces an immediate reconnect attempt instead of waiting out the automatic backoff timer.
    *  Safe to call whether the socket is mid-connect, stuck, or already closed. */
   reconnectNow() {
     if (this.closed) return;
-    clearTimeout(this._reconnectTimer);
+    clearTimeout(this._reconnectTimer); clearTimeout(this._connectTimeout);
     this.alive = false;
     try { this.ws?.close(); } catch {}
     this.connect();

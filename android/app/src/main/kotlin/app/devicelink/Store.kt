@@ -4,7 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Site(val pk: String, val label: String, val alias: String, val pairedAt: Long, val lastSeen: Long)
+data class Site(val pk: String, val label: String, val alias: String, val pairedAt: Long, val lastSeen: Long, val locationRemembered: Boolean = false)
 
 /** Local-only storage: paired sites (public keys only), STUN list, re-approval flag. */
 class Store private constructor(ctx: Context) {
@@ -20,13 +20,13 @@ class Store private constructor(ctx: Context) {
         val a = JSONArray(sp.getString("sites", "[]"))
         return (0 until a.length()).map {
             val o = a.getJSONObject(it)
-            Site(o.getString("pk"), o.getString("label"), o.getString("alias"), o.getLong("pairedAt"), o.optLong("lastSeen"))
+            Site(o.getString("pk"), o.getString("label"), o.getString("alias"), o.getLong("pairedAt"), o.optLong("lastSeen"), o.optBoolean("locationRemembered", false))
         }
     }
 
     private fun write(l: List<Site>) {
         val a = JSONArray()
-        l.forEach { a.put(JSONObject().put("pk", it.pk).put("label", it.label).put("alias", it.alias).put("pairedAt", it.pairedAt).put("lastSeen", it.lastSeen)) }
+        l.forEach { a.put(JSONObject().put("pk", it.pk).put("label", it.label).put("alias", it.alias).put("pairedAt", it.pairedAt).put("lastSeen", it.lastSeen).put("locationRemembered", it.locationRemembered)) }
         sp.edit().putString("sites", a.toString()).apply()
     }
 
