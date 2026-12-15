@@ -1,7 +1,8 @@
 // Part 2 (status/info), Part 3 (notifications + ring), Part 4 (live location) — all driven by
 // plain JSON messages over the already-connected DataChannel (see session.js sendTo()/'msg' events).
 // Everything here is IMPLEMENTED and real: no placeholder buttons, no fake data.
-import * as S from './session.js';
+import * as S from './session.js?v=7';
+import * as Extra from './extra.js?v=7';
 
 const $ = s => document.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -19,7 +20,7 @@ const fmtAgo = ts => { const s = Math.max(0, (Date.now() - ts) / 1000 | 0); if (
 
 // ---- per-device ephemeral live state (lost on refresh, which is correct: it's live telemetry) ----
 const live = new Map(); // deviceId -> { status, tracking: {state, lat,lng,accuracy,ts}|null, ringing: bool }
-function liveFor(id) { if (!live.has(id)) live.set(id, { status: null, tracking: null, ringing: false }); return live.get(id); }
+function liveFor(id) { if (!live.has(id)) live.set(id, { status: null, tracking: null, ringing: false, camera: null, mic: null, lostMode: false }); return live.get(id); }
 
 // ---- persisted, capped local history (Part 2: activity log + connection history; Part 3: notification history) ----
 const HKEY = 'dl.history';
@@ -42,6 +43,58 @@ export function onDetailsChange(fn) { onChange = fn; }
 export function handleDeviceMessage(device, m) {
   const live = liveFor(device.id);
   switch (m.t) {
+    case 'renegotiate-offer':
+      // The phone just added a camera/mic track and needs this side to answer — no signature
+      // needed here (unlike initial pairing): this travels over the already-authenticated,
+      // DTLS-encrypted DataChannel, which is itself the thing that was signature-verified at pairing.
+      S.applyRenegotiationOffer(device.id, m.sdp)
+        .then(sdp => S.sendTo(device.id, { t: 'renegotiate-answer', sdp }))
+        .catch(() => {});
+      return;
+    case 'camera-started':
+      live.camera = { active: true, facing: m.facing || 'back' };
+      pushHistory(device.id, { kind: 'camera', detail: { state: 'started', facing: m.facing } });
+      break;
+    case 'camera-stopped':
+      live.camera = null;
+      pushHistory(device.id, { kind: 'camera', detail: { state: 'stopped', reason: m.reason } });
+      break;
+    case 'camera-denied':
+      live.camera = { active: false, denied: true };
+      pushHistory(device.id, { kind: 'camera', detail: { state: 'denied' } });
+      break;
+    case 'mic-started':
+      live.mic = { active: true };
+      pushHistory(device.id, { kind: 'mic', detail: { state: 'started' } });
+      break;
+    case 'mic-stopped':
+      live.mic = null;
+      pushHistory(device.id, { kind: 'mic', detail: { state: 'stopped', reason: m.reason } });
+      break;
+    case 'mic-denied':
+      live.mic = { active: false, denied: true };
+      pushHistory(device.id, { kind: 'mic', detail: { state: 'denied' } });
+      break;
+    case 'chat': Extra.onChatMessage(device, m); return;
+    case 'chat-ack': Extra.onChatAck(device, m); return;
+    case 'geofence-event':
+      Extra.onGeofenceEvent(device, m);
+      pushHistory(device.id, { kind: 'geofence', detail: { name: m.name, type: m.type } });
+      return;
+    case 'file-meta': Extra.onFileMeta(device, m); return;
+    case 'file-done': Extra.onFileDone(device); return;
+    case 'sos':
+      Extra.onSos(device, m);
+      pushHistory(device.id, { kind: 'sos', detail: { message: m.message } });
+      return;
+    case 'lost-mode-enabled':
+      live.lostMode = true;
+      pushHistory(device.id, { kind: 'lost-mode', detail: { state: 'enabled' } });
+      break;
+    case 'lost-mode-disabled':
+      live.lostMode = false;
+      pushHistory(device.id, { kind: 'lost-mode', detail: { state: 'disabled' } });
+      break;
     case 'status':
       live.status = m;
       break;
@@ -114,6 +167,10 @@ function historyList(deviceId) {
     paired: 'Paired', revoked: 'Access revoked', 'notify-sent': 'Notification sent: “' + e.detail.title + '”',
     'notify-ack': 'Notification delivered', 'ring-sent': 'Ring requested', 'ring-stopped': 'Ring stopped (' + e.detail.reason + ')',
     track: 'Location tracking: ' + e.detail.state,
+    camera: 'Camera ' + e.detail.state, mic: 'Microphone ' + e.detail.state,
+    geofence: 'Geofence ' + e.detail.type + ': ' + e.detail.name,
+    sos: '🚨 SOS: ' + (e.detail.message || 'triggered'),
+    'lost-mode': 'Lost mode ' + e.detail.state,
   }[e.kind] || e.kind);
   return h('ul', { class: 'hist' }, ...items.map(e => h('li', {}, h('span', { class: 'muted' }, fmtTime(e.ts) + ' — '), label(e))));
 }
@@ -144,6 +201,54 @@ function ringPanel(device, canSend, live) {
       ? h('div', { class: 'row' }, h('span', { class: 'badge online' }, '🔊 Ringing'), h('button', { class: 'danger', onclick: () => { S.sendTo(device.id, { t: 'ring-stop' }); } }, 'Stop ringing'))
       : h('button', { disabled: canSend ? null : 'disabled', onclick: () => { const id = uid(); if (S.sendTo(device.id, { t: 'ring', id })) pushHistory(device.id, { kind: 'ring-sent', detail: {} }); onChange(device.id); } }, 'Ring at max volume'));
 }
+
+function cameraPanel(device, canSend, live) {
+  const cam = live.camera;
+  const box = h('div', { class: 'subsection' }, h('h4', {}, 'Live camera'));
+  if (!cam || !cam.active) {
+    if (cam?.denied) box.append(h('p', { class: 'muted err-text' }, 'Denied on the phone.'));
+    box.append(h('button', { disabled: canSend ? null : 'disabled', onclick: () => S.sendTo(device.id, { t: 'camera-request' }) }, 'Start camera'));
+    return box;
+  }
+  const videoId = 'cam-' + device.id;
+  box.append(
+    h('div', { class: 'row' },
+      h('span', { class: 'muted' }, 'Facing: ' + cam.facing),
+      h('button', { onclick: () => S.sendTo(device.id, { t: 'camera-switch' }) }, 'Switch camera'),
+      h('button', { class: 'danger', onclick: () => S.sendTo(device.id, { t: 'camera-stop' }) }, 'Stop')),
+    h('video', { id: videoId, class: 'livevideo', autoplay: 'autoplay', playsinline: 'playsinline' })
+  );
+  queueMicrotask(() => attachMedia(device.id, videoId, 'video'));
+  return box;
+}
+function micPanel(device, canSend, live) {
+  const mic = live.mic;
+  const box = h('div', { class: 'subsection' }, h('h4', {}, 'Live audio'));
+  if (!mic || !mic.active) {
+    if (mic?.denied) box.append(h('p', { class: 'muted err-text' }, 'Denied on the phone.'));
+    box.append(h('button', { disabled: canSend ? null : 'disabled', onclick: () => S.sendTo(device.id, { t: 'mic-request' }) }, 'Start listening'));
+    return box;
+  }
+  const audioId = 'mic-' + device.id;
+  box.append(
+    h('div', { class: 'row' }, h('span', { class: 'badge online' }, '🎤 Live'), h('button', { class: 'danger', onclick: () => S.sendTo(device.id, { t: 'mic-stop' }) }, 'Stop')),
+    h('audio', { id: audioId, autoplay: 'autoplay' })
+  );
+  queueMicrotask(() => attachMedia(device.id, audioId, 'audio'));
+  return box;
+}
+const mediaStreams = new Map(); // deviceId -> MediaStream (accumulated remote tracks)
+function attachMedia(deviceId, elId, kind) {
+  const el = document.getElementById(elId); if (!el) return;
+  S.onTrack(deviceId, e => {
+    let stream = mediaStreams.get(deviceId);
+    if (!stream) { stream = new MediaStream(); mediaStreams.set(deviceId, stream); }
+    if (e.track.kind === kind) { stream.addTrack(e.track); el.srcObject = stream; }
+  });
+  const existing = mediaStreams.get(deviceId);
+  if (existing) el.srcObject = existing;
+}
+export function destroyMedia(deviceId) { S.offTrack(deviceId); mediaStreams.delete(deviceId); }
 
 let mapInstances = new Map(); // deviceId -> {map, marker}
 function trackPanel(device, canSend, live) {
@@ -205,6 +310,13 @@ export function tabContent(device, isOnline, tab) {
     case 'notify': return notifyPanel(device, isOnline);
     case 'ring': return ringPanel(device, isOnline, live);
     case 'location': return trackPanel(device, isOnline, live);
+    case 'camera': return cameraPanel(device, isOnline, live);
+    case 'audio': return micPanel(device, isOnline, live);
+    case 'geofence': return Extra.geofencePanel(device, isOnline);
+    case 'chat': return Extra.chatPanel(device, isOnline);
+    case 'files': return Extra.filesPanel(device, isOnline);
+    case 'sos': return Extra.sosPanel(device);
+    case 'lost': return Extra.lostModePanel(device, isOnline, live.lostMode);
     case 'activity': return historyList(device.id);
     default: return h('div', {});
   }

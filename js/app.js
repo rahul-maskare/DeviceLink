@@ -1,6 +1,7 @@
-import * as C from './crypto.js';
-import * as S from './session.js';
-import * as D from './details.js';
+import * as C from './crypto.js?v=7';
+import * as S from './session.js?v=7';
+import * as D from './details.js?v=7';
+import * as Extra from './extra.js?v=7';
 
 const $ = s => document.querySelector(s);
 const K = { dev: 'dl.devices', set: 'dl.settings', n: 'dl.counter' };
@@ -67,6 +68,9 @@ function render() {
         h('div', { class: 'grow' }, h('h3', {}, d.name), h('div', { class: 'muted' }, info)),
         h('span', { class: 'badge ' + st }, label)),
       h('div', { class: 'muted' }, 'Last seen: ' + (st === 'online' ? 'now' : ago(d.lastSeen))),
+      (st === 'connecting' || st === 'retrying') && S.relayStatus().lastError
+        ? h('div', { class: 'muted err-text' }, 'Relay: ' + S.relayStatus().lastError)
+        : null,
       h('div', { class: 'actions' },
         st === 'online' ? h('button', { onclick: () => S.disconnect(d.id) }, 'Disconnect')
           : d.phonePk ? h('button', { onclick: async () => {
@@ -147,7 +151,7 @@ async function openPair(d) {
     offerCode = code; drawQr($('#offerQr'), code);
     $('#offerState').textContent = 'Valid for 10 minutes. Keep this window open until the phone shows its answer.';
     $('#pairCode').textContent = 'Generating…'; $('#pairCodeErr').hidden = true;
-    S.publishPairingCode(d, code).then(c => { if (pairing?.id === d.id) $('#pairCode').textContent = c.match(/.{1,4}/g).join('-'); })
+    S.publishPairingCode(d, code).then(c => { if (pairing?.id === d.id) $('#pairCode').textContent = c.slice(0, 3) + ' ' + c.slice(3); })
       .catch(e => { if (pairing?.id === d.id) { $('#pairCode').textContent = 'Unavailable'; $('#pairCodeErr').hidden = false; $('#pairCodeErr').textContent = (e.message || 'Could not reach the relay') + ' — use the QR or “Copy full offer text” instead.'; } });
   } catch (e) { if (e.message !== 'Cancelled') { $('#offerState').textContent = ''; setStatus('Could not create the offer: ' + e.message, 'err'); } }
   render();
@@ -166,7 +170,7 @@ $('#copyOffer').onclick = async () => { try { await navigator.clipboard.writeTex
 $('#pairClose').onclick = () => $('#pairDlg').close();
 $('#pairDlg').addEventListener('close', () => {
   stopScan();
-  if (pairing) { if (pairing.phonePk) S.watch(pairing, settings.stun, onEvt); else S.cancel(pairing.id); }
+  if (pairing) { if (pairing.phonePk) { S.watch(pairing, settings.stun, onEvt); S.onBinary(pairing.id, buf => Extra.onFileChunk(pairing, buf)); } else S.cancel(pairing.id); }
   pairing = null; render();
 });
 
@@ -205,6 +209,14 @@ const FEATURES = [
   ['Part 2: battery, network, storage, device info, permissions, activity log', 1],
   ['Part 3: send notifications + delivery status, ring at max volume', 1],
   ['Part 4: on-demand live location with approval, map, Stop', 1],
+  ['6-digit numeric pairing codes (short expiry, single-use)', 1],
+  ['Part 5: live camera (front/back, visible on phone, consent every time)', 1],
+  ['Part 6: live audio (visible indicator, consent every time)', 1],
+  ['Geofence (circle zones, enter/exit alerts, offline event queue)', 1],
+  ['Chat (two-way, delivery ticks, persisted history)', 1],
+  ['File transfer (chunked over DataChannel, 64MB cap, no resume)', 1],
+  ['SOS (direct SMS to configured contacts + alert to connected site)', 1],
+  ['Lost Mode (lock-screen-visible message; does not defeat the OS PIN)', 1],
   ['Device cards, search, rename, remove', 1], ['Online/offline badge and last seen (local)', 1], ['Light and dark theme', 1],
   ['Battery, storage, permissions, activity log (Part 2)', 0], ['Notifications and Ring (Part 3)', 0], ['Live location (Part 4)', 0],
   ['Live camera (Part 5)', 0], ['Live audio (Part 6)', 0], ['Lost mode, geofence, chat, files, SOS and more (Part 7)', 0]
@@ -232,11 +244,15 @@ $('#wipeBtn').onclick = () => {
 // ---------- auto-reconnect (relay) ----------
 function syncWatchers() {
   for (const d of devices) {
-    if (d.phonePk && !d.revoked) S.watch(d, settings.stun, onEvt);
+    if (d.phonePk && !d.revoked) {
+      S.watch(d, settings.stun, onEvt);
+      S.onBinary(d.id, buf => Extra.onFileChunk(d, buf)); // register once: file chunks must never be dropped, tab open or not
+    }
   }
 }
 
 D.onDetailsChange(() => { renderDetailsBody(); render(); });
+Extra.onExtraChange(() => renderDetailsBody());
 
 function currentOnline(id) { return S.get(id)?.state === 'online'; }
 function renderDetailsBody() {
@@ -253,7 +269,7 @@ function openDetails(d) {
 }
 document.querySelectorAll('#detailsDlg .tab').forEach(b => b.onclick = () => { D.setTab(b.dataset.tab); renderDetailsBody(); });
 $('#detailsClose').onclick = () => $('#detailsDlg').close();
-$('#detailsDlg').addEventListener('close', () => { D.destroyMap(D.currentDeviceId()); D.close(); });
+$('#detailsDlg').addEventListener('close', () => { D.destroyMap(D.currentDeviceId()); D.destroyMedia(D.currentDeviceId()); Extra.destroyGeofMap(); D.close(); });
 // live tabs (status/location) refresh on their own timer even with no new message, so "time ago" etc. stay current
 setInterval(() => { if (D.currentDeviceId() && ['status', 'location'].includes(D.getTab())) renderDetailsBody(); }, 5000);
 

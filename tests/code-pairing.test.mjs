@@ -5,11 +5,12 @@
 import * as C from '../web/js/crypto.js';
 let fail = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fail++; };
 
-ok(/^[0-9A-Z]{8}$/.test(C.shortCode()), 'shortCode() is 8 uppercase alnum chars');
-ok(new Set(Array.from({ length: 500 }, () => C.shortCode())).size === 500, '500 generated codes are all distinct');
-ok(!/[ILOU]/.test(Array.from({ length: 2000 }, () => C.shortCode()).join('')), 'generated codes never contain easily-confused I, L, O, U');
-ok(C.normalizeCode(' qg39-97jm ') === 'QG3997JM', 'normalizeCode uppercases and strips punctuation/spaces');
-ok(C.normalizeCode('o1Il') === '0111', 'normalizeCode corrects common misreads (O->0, I/L->1)');
+ok(/^[0-9]{6}$/.test(C.shortCode()), 'shortCode() is exactly 6 numeric digits');
+const many = Array.from({ length: 2000 }, () => C.shortCode());
+ok(new Set(many).size > 1900, 'generated codes are overwhelmingly distinct across 2000 draws (some collision is expected at 6 digits — this just checks the generator is not stuck): ' + new Set(many).size);
+ok(many.every(c => Number(c) >= 0 && Number(c) <= 999999), 'every code is in the 000000-999999 range');
+ok(C.normalizeCode(' 48-29 13 ') === '482913', 'normalizeCode strips punctuation/spaces, digits only');
+ok(C.normalizeCode('abc123') === '123', 'normalizeCode strips non-digit characters entirely (no letter correction for a numeric-only code)');
 
 class FakeBroker {
   constructor() { this.retained = new Map(); this.subs = new Map(); }
@@ -53,8 +54,9 @@ broker.subscribe('dl/pair/' + code, p => { replaySaw = p; });
 ok(replaySaw === 'unset', 'a late subscriber after clearing gets nothing: the code cannot be reused');
 
 // --- a stranger trying a random guess during the window gets no offer for an unused code ---
+let guessCode; do { guessCode = C.shortCode(); } while (guessCode === code); // ensure a genuinely different guess
 let strangerSaw = 'unset';
-broker.subscribe('dl/pair/' + C.shortCode(), p => { strangerSaw = p; });
+broker.subscribe('dl/pair/' + guessCode, p => { strangerSaw = p; });
 ok(strangerSaw === 'unset', 'guessing a different code yields nothing (no retained offer exists there)');
 
 process.exit(fail ? 1 : 0);

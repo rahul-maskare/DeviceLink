@@ -76,6 +76,22 @@ class MainActivity : ComponentActivity() {
 
 private data class PendingOffer(val code: String, val site: String, val pk: String)
 
+/** The visible, on-screen camera preview required while streaming — never hidden. */
+@Composable
+private fun CameraPreview(track: org.webrtc.VideoTrack) {
+    androidx.compose.ui.viewinterop.AndroidView(
+        modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+        factory = { ctx ->
+            org.webrtc.SurfaceViewRenderer(ctx).apply {
+                init(MediaEgl.base.eglBaseContext, null)
+                setMirror(false)
+                track.addSink(this)
+            }
+        },
+        onRelease = { renderer -> track.removeSink(renderer) }
+    )
+}
+
 /** Alternative to scanning: type the short code shown on the website. Same approval dialog follows. */
 @Composable
 private fun CodeEntry(ctx: android.content.Context) {
@@ -86,20 +102,17 @@ private fun CodeEntry(ctx: android.content.Context) {
         TextButton({ open = true }, Modifier.fillMaxWidth()) { Text("Or enter the pairing code shown on the website") }
     } else {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("This is the short PAIRING CODE box (2 groups of 4) — not the longer key fingerprint.", style = MaterialTheme.typography.bodySmall)
+            Text("Enter the 6-digit pairing code shown on the website.", style = MaterialTheme.typography.bodySmall)
             OutlinedTextField(
-                typed, { typed = it.uppercase(); err = null }, Modifier.fillMaxWidth(),
-                placeholder = { Text("e.g. QG39-97JM") }, singleLine = true
+                typed, { typed = it.filter(Char::isDigit).take(6); err = null }, Modifier.fillMaxWidth(),
+                placeholder = { Text("e.g. 482913") }, singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword)
             )
             err?.let { Text(it, color = Color(0xFFC0392B), style = MaterialTheme.typography.bodySmall) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button({
-                    val clean = typed.filter { it.isLetterOrDigit() }
-                    when {
-                        clean.length == 12 -> err = "That's 12 characters — this looks like the site's key fingerprint, not the pairing code. Use the shorter code (8 characters) shown separately on the website."
-                        clean.length != 8 -> err = "The pairing code is always 8 characters. Check the website and try again."
-                        else -> { SessionService.startWithCode(ctx, clean); open = false; typed = "" }
-                    }
+                    if (typed.length != 6) err = "The pairing code is always exactly 6 digits."
+                    else { SessionService.startWithCode(ctx, typed); open = false; typed = "" }
                 }) { Text("Connect") }
                 TextButton({ open = false; typed = ""; err = null }) { Text("Cancel") }
             }
@@ -115,6 +128,27 @@ fun Home() {
     val trackRequest by Bus.trackRequest.collectAsState()
     val tracking by Bus.tracking.collectAsState()
     val ringing by Bus.ringing.collectAsState()
+    val cameraRequest by Bus.cameraRequest.collectAsState()
+    val micRequest by Bus.micRequest.collectAsState()
+    val cameraActive by Bus.cameraActive.collectAsState()
+    val micActive by Bus.micActive.collectAsState()
+    val localVideoTrack by Bus.localVideoTrack.collectAsState()
+    val lostModeState by Bus.lostModeState.collectAsState()
+    val chatUpdated by Bus.chatUpdated.collectAsState()
+    val fileProgress by Bus.fileProgress.collectAsState()
+    val sosStatus by Bus.sosStatus.collectAsState()
+    var sosConfirm by remember { mutableStateOf(false) }
+    var showSosSettings by remember { mutableStateOf(false) }
+    var chatText by remember { mutableStateOf("") }
+    val smsPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val name = uri.lastPathSegment ?: "file"
+            val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+            val bytes = try { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } } catch (_: Exception) { null }
+            if (bytes != null) SessionService.sendFileRequest(ctx, name, mime, bytes)
+        }
+    }
     var sites by remember { mutableStateOf(store.sites()) }
     var pending by remember { mutableStateOf<PendingOffer?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -128,12 +162,20 @@ fun Home() {
         val action = if (rememberLocationChoice) SessionService.ACTION_TRACK_APPROVE else SessionService.ACTION_TRACK_APPROVE_ONCE
         if (results.values.any { it }) SessionService.command(ctx, action) else SessionService.command(ctx, SessionService.ACTION_TRACK_DENY)
     }
+    val cameraPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) SessionService.command(ctx, SessionService.ACTION_CAMERA_APPROVE) else SessionService.command(ctx, SessionService.ACTION_CAMERA_DENY)
+    }
+    val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) SessionService.command(ctx, SessionService.ACTION_MIC_APPROVE) else SessionService.command(ctx, SessionService.ACTION_MIC_DENY)
+    }
     val notifOk = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     LaunchedEffect(Unit) {
         if (!notifOk) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         SessionService.listen(ctx) // resumes automatic reconnection to already-paired sites, if any
     }
+    val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+    var batteryUnrestricted by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: true) }
 
     val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
         val txt = r.contents
@@ -218,10 +260,59 @@ fun Home() {
                         Text("📍 Sharing location", fontWeight = FontWeight.Bold, color = Color(0xFF1B6EB9))
                         TextButton({ SessionService.command(ctx, SessionService.ACTION_TRACK_STOP_LOCAL) }) { Text("Stop sharing") }
                     }
+                    if (micActive) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("🎤 Microphone live", fontWeight = FontWeight.Bold, color = Color(0xFF9B2BB9))
+                        TextButton({ SessionService.command(ctx, SessionService.ACTION_MIC_STOP_LOCAL) }) { Text("Stop") }
+                    }
+                    if (cameraActive) {
+                        Text("📷 Camera live — visible below", fontWeight = FontWeight.Bold, color = Color(0xFFC0392B))
+                        localVideoTrack?.let { CameraPreview(it) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton({ SessionService.command(ctx, SessionService.ACTION_CAMERA_SWITCH_LOCAL) }) { Text("Switch camera") }
+                            TextButton({ SessionService.command(ctx, SessionService.ACTION_CAMERA_STOP_LOCAL) }) { Text("Stop camera") }
+                        }
+                    }
+                    fileProgress?.let { (name, pct) -> Text("File: $name — $pct%", style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+            is Ui.Connected -> { /* chat UI appended as a separate card below, keyed off the same state */ }
+        }
+
+        val connectedSitePk by Bus.connectedSitePk.collectAsState()
+        if (ui is Ui.Connected && connectedSitePk != null) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Chat", fontWeight = FontWeight.Bold)
+                    val history = remember(chatUpdated, connectedSitePk) { store.chatHistory(connectedSitePk!!).takeLast(20) }
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (history.isEmpty()) Text("No messages yet.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                        history.forEach { m ->
+                            Text((if (m.from == "phone") "Me: " else "Site: ") + m.text, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(chatText, { chatText = it }, Modifier.weight(1f), placeholder = { Text("Message") })
+                        Button({ if (chatText.isNotBlank()) { SessionService.sendChatRequest(ctx, chatText); chatText = "" } }) { Text("Send") }
+                    }
+                    OutlinedButton({ filePicker.launch("*/*") }, Modifier.fillMaxWidth()) { Text("Send a file") }
                 }
             }
         }
-
+        if (lostModeState.enabled) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) { Text("🔒 Lost mode is ON", fontWeight = FontWeight.Bold, color = Color(0xFFC0392B)) }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Emergency SOS", fontWeight = FontWeight.Bold)
+                sosStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button({ sosConfirm = true }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC0392B))) { Text("SOS") }
+                    TextButton({ showSosSettings = true }) { Text("Contacts (${store.sosContacts.size})") }
+                }
+            }
+        }
         if (active || listening) {
             Button({ SessionService.command(ctx, SessionService.ACTION_STOP) }, Modifier.fillMaxWidth()) {
                 Text(if (listening) "Stop waiting (go fully offline)" else "STOP session")
@@ -234,6 +325,19 @@ fun Home() {
             if (!notifOk) Text("Notifications are off, so the session notification is hidden. Allow them in system settings.", color = Color(0xFFC0392B))
         }
 
+        if (!batteryUnrestricted && sites.isNotEmpty()) {
+            Card(Modifier.fillMaxWidth(), colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = Color(0xFFFFF3CD))) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Battery optimization may stop auto-reconnect", fontWeight = FontWeight.Bold, color = Color(0xFF7A5B00))
+                    Text("Some phones kill background apps aggressively, which can stop DeviceLink from reconnecting on its own. Exempting it from battery optimization fixes this.", color = Color(0xFF7A5B00))
+                    Button({
+                        val i = android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:" + ctx.packageName))
+                        try { ctx.startActivity(i) } catch (_: Exception) {}
+                        batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: true
+                    }) { Text("Allow DeviceLink to run in the background") }
+                }
+            }
+        }
         HorizontalDivider()
         Text("Paired websites", fontWeight = FontWeight.Bold)
         if (sites.isEmpty()) Text("None yet.")
@@ -302,6 +406,64 @@ fun Home() {
                 }) { Text("Share location") }
             },
             dismissButton = { TextButton({ SessionService.command(ctx, SessionService.ACTION_TRACK_DENY) }) { Text("Deny") } }
+        )
+    }
+    cameraRequest?.let { site ->
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Share your camera?") },
+            text = { Text("$site is asking to view this phone's camera, live. The camera will open visibly on this screen and stays on until you stop it. Every request asks again — this is never remembered.") },
+            confirmButton = {
+                TextButton({
+                    val ok = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                    if (ok) SessionService.command(ctx, SessionService.ACTION_CAMERA_APPROVE) else cameraPerm.launch(Manifest.permission.CAMERA)
+                }) { Text("Share camera") }
+            },
+            dismissButton = { TextButton({ SessionService.command(ctx, SessionService.ACTION_CAMERA_DENY) }) { Text("Deny") } }
+        )
+    }
+    micRequest?.let { site ->
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Share your microphone?") },
+            text = { Text("$site is asking to listen to this phone's microphone, live, until you stop it. Every request asks again — this is never remembered.") },
+            confirmButton = {
+                TextButton({
+                    val ok = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (ok) SessionService.command(ctx, SessionService.ACTION_MIC_APPROVE) else micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                }) { Text("Share microphone") }
+            },
+            dismissButton = { TextButton({ SessionService.command(ctx, SessionService.ACTION_MIC_DENY) }) { Text("Deny") } }
+        )
+    }
+    if (sosConfirm) {
+        AlertDialog(
+            onDismissRequest = { sosConfirm = false },
+            title = { Text("Send SOS?") },
+            text = { Text("This sends your location and an alert message by SMS to your configured contacts, and to the connected website if any. Only use this for a real emergency.") },
+            confirmButton = { TextButton({ sosConfirm = false; SessionService.sos(ctx, "Emergency! I need help.") }) { Text("Send SOS", color = Color(0xFFC0392B)) } },
+            dismissButton = { TextButton({ sosConfirm = false }) { Text("Cancel") } }
+        )
+    }
+    if (showSosSettings) {
+        var contactsText by remember { mutableStateOf(store.sosContacts.joinToString("\n")) }
+        AlertDialog(
+            onDismissRequest = { showSosSettings = false },
+            title = { Text("SOS contacts") },
+            text = {
+                Column {
+                    Text("One phone number per line. DeviceLink sends an SMS directly — no server involved.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(contactsText, { contactsText = it }, minLines = 3)
+                }
+            },
+            confirmButton = {
+                TextButton({
+                    val numbers = contactsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (numbers.isNotEmpty() && ContextCompat.checkSelfPermission(ctx, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) smsPerm.launch(Manifest.permission.SEND_SMS)
+                    store.sosContacts = numbers; showSosSettings = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton({ showSosSettings = false }) { Text("Cancel") } }
         )
     }
     error?.let { e ->

@@ -17,6 +17,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.webrtc.DataChannel
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -42,7 +44,22 @@ object Bus {
     val trackRequest = MutableStateFlow<String?>(null)
     val tracking = MutableStateFlow(false)
     val ringing = MutableStateFlow(false)
+    /** Parts 5 & 6: camera/mic requests always ask — never remembered, unlike location. */
+    val cameraRequest = MutableStateFlow<String?>(null)
+    val micRequest = MutableStateFlow<String?>(null)
+    val cameraActive = MutableStateFlow(false)
+    val micActive = MutableStateFlow(false)
+    val localVideoTrack = MutableStateFlow<VideoTrack?>(null)
+    /** Priority 5/7: lost mode state, read by LostModeActivity and MainActivity. */
+    val lostModeState = MutableStateFlow(Store.LostModeState(false))
+    val chatUpdated = MutableStateFlow(0L) // bumped on every chat change, so the UI can refresh
+    val fileProgress = MutableStateFlow<Pair<String, Int>?>(null) // (name, percent) while a transfer runs
+    val sosStatus = MutableStateFlow<String?>(null)
+    /** The currently-connected site's public key, so the UI can look up its chat history in Store. */
+    val connectedSitePk = MutableStateFlow<String?>(null)
 }
+/** Shared GL context so the capture pipeline and the on-screen preview renderer agree. */
+object MediaEgl { val base: EglBase by lazy { EglBase.create() } }
 
 private open class SdpAdapter : SdpObserver {
     override fun onCreateSuccess(d: SessionDescription?) {}
@@ -76,6 +93,32 @@ class SessionService : Service() {
         const val ACTION_RESET_LOCATION_MEMORY = "app.devicelink.RESET_LOCATION_MEMORY"
         const val ACTION_TRACK_DENY = "app.devicelink.TRACK_DENY"
         const val ACTION_TRACK_STOP_LOCAL = "app.devicelink.TRACK_STOP_LOCAL"
+        const val ACTION_CAMERA_APPROVE = "app.devicelink.CAMERA_APPROVE"
+        const val ACTION_CAMERA_DENY = "app.devicelink.CAMERA_DENY"
+        const val ACTION_CAMERA_STOP_LOCAL = "app.devicelink.CAMERA_STOP_LOCAL"
+        const val ACTION_CAMERA_SWITCH_LOCAL = "app.devicelink.CAMERA_SWITCH_LOCAL"
+        const val ACTION_MIC_APPROVE = "app.devicelink.MIC_APPROVE"
+        const val ACTION_MIC_DENY = "app.devicelink.MIC_DENY"
+        const val ACTION_MIC_STOP_LOCAL = "app.devicelink.MIC_STOP_LOCAL"
+        const val ACTION_SOS = "app.devicelink.SOS"
+        /** Triggers SOS even if no SessionService is currently running (unlike command()), since an
+         *  emergency should not depend on the app happening to be mid-session. */
+        fun sos(ctx: Context, message: String) {
+            ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_SOS).putExtra("message", message))
+        }
+        private const val ACTION_SEND_CHAT = "app.devicelink.SEND_CHAT"
+        private const val ACTION_SEND_FILE = "app.devicelink.SEND_FILE"
+        fun sendChatRequest(ctx: Context, text: String) {
+            if (running) ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_SEND_CHAT).putExtra("text", text))
+        }
+        /** Files go through a short-lived cache file (Binder transactions have a ~1MB limit, so raw
+         *  bytes cannot always ride in the Intent extras for larger files). */
+        fun sendFileRequest(ctx: Context, name: String, mime: String, bytes: ByteArray) {
+            if (!running) return
+            val f = java.io.File(ctx.cacheDir, "dl_send_" + System.currentTimeMillis())
+            f.writeBytes(bytes)
+            ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_SEND_FILE).putExtra("path", f.absolutePath).putExtra("name", name).putExtra("mime", mime))
+        }
         private const val CH = "session"
         private const val NID = 1
         @Volatile var running = false
@@ -119,6 +162,11 @@ class SessionService : Service() {
     private var autoMode = false
     private var viaCode: String? = null
     private val ring by lazy { RingController(applicationContext) }
+    private var media: MediaController? = null
+    private var pendingCameraId: String? = null
+    private var pendingMicId: String? = null
+    private var incomingFile: IncomingFile? = null
+    private var sendingFileName: String? = null
     private var locationTracker: LocationTracker? = null
     private var statusTimer: Runnable? = null
     private var pendingTrackId: String? = null
@@ -136,6 +184,40 @@ class SessionService : Service() {
         store = Store.get(this); running = true
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CH, "Active session", NotificationManager.IMPORTANCE_LOW))
+        val lm = store.lostMode
+        Bus.lostModeState.value = lm
+        if (lm.enabled) launchLostModeScreen()
+        startGeofenceLoop()
+    }
+
+    // ---------- Priority 7: geofence (periodic check while this service runs — see README) ----------
+    private fun startGeofenceLoop() {
+        val tick = object : Runnable {
+            override fun run() {
+                if (store.geofences.isNotEmpty()) {
+                    val loc = SosSender.bestEffortLocation(this@SessionService)
+                    if (loc != null) {
+                        val (events, next) = GeofenceMath.checkTransitions(store.geofences, loc.latitude, loc.longitude, store.geofenceInsideState)
+                        store.geofenceInsideState = next.toMutableMap()
+                        events.forEach { (f, type) ->
+                            val evt = JSONObject().put("t", "geofence-event").put("id", f.id).put("name", f.name).put("type", type)
+                            if (connected) send(evt) else store.pendingGeofenceEvents = store.pendingGeofenceEvents + evt.toString()
+                        }
+                    }
+                }
+                h.postDelayed(this, 120_000) // every 2 minutes — a lightweight poll, not true OS-level geofencing
+            }
+        }
+        h.postDelayed(tick, 10_000)
+    }
+    private fun launchLostModeScreen() {
+        val full = PendingIntent.getActivity(this, 42, Intent(this, LostModeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("lostmode", "Lost mode", NotificationManager.IMPORTANCE_HIGH))
+        nm.notify(4, NotificationCompat.Builder(this, "lostmode").setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Lost mode is on").setFullScreenIntent(full, true).setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_CALL).build())
+        try { startActivity(Intent(this, LostModeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
     }
 
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
@@ -145,14 +227,14 @@ class SessionService : Service() {
                 startFg("Preparing connection…")
                 h.removeCallbacksAndMessages(null); tearDown()
                 ended = false; connected = false; published = false; autoMode = false; viaCode = null
-                begin(i.getStringExtra("offer") ?: "", i.getBooleanExtra("approved", false))
+                begin(i?.getStringExtra("offer") ?: "", i?.getBooleanExtra("approved", false) ?: false)
             }
             ACTION_CODE -> {
                 stopRelay()
                 startFg("Looking up the code…")
                 h.removeCallbacksAndMessages(null); tearDown()
                 ended = false; connected = false; published = false; autoMode = false
-                lookupCode(i.getStringExtra("code")?.trim()?.uppercase()?.replace(Regex("[^0-9A-Z]"), "") ?: "")
+                lookupCode(i?.getStringExtra("code")?.trim()?.replace(Regex("[^0-9]"), "") ?: "")
             }
             ACTION_LISTEN -> if (ended) { startListening() }
             ACTION_STOP -> if (ended && relay == null) stopSelf() else {
@@ -172,6 +254,23 @@ class SessionService : Service() {
             ACTION_RESET_LOCATION_MEMORY -> { val pk = i?.getStringExtra("pk"); store.find(pk ?: "")?.let { store.put(it.copy(locationRemembered = false)) } }
             ACTION_TRACK_DENY -> { pendingTrackId?.let { send(JSONObject().put("t", "track-denied").put("id", it)) }; pendingTrackId = null; Bus.trackRequest.value = null }
             ACTION_TRACK_STOP_LOCAL -> stopTracking("phone")
+            ACTION_CAMERA_APPROVE -> approveCamera()
+            ACTION_CAMERA_DENY -> { pendingCameraId?.let { send(JSONObject().put("t", "camera-denied").put("id", it)) }; pendingCameraId = null; Bus.cameraRequest.value = null }
+            ACTION_CAMERA_STOP_LOCAL -> stopCameraFeature("phone")
+            ACTION_CAMERA_SWITCH_LOCAL -> media?.switchCamera()
+            ACTION_MIC_APPROVE -> approveMic()
+            ACTION_MIC_DENY -> { pendingMicId?.let { send(JSONObject().put("t", "mic-denied").put("id", it)) }; pendingMicId = null; Bus.micRequest.value = null }
+            ACTION_MIC_STOP_LOCAL -> stopMicFeature("phone")
+            ACTION_SEND_CHAT -> i?.getStringExtra("text")?.let { sendChat(it) }
+            ACTION_SEND_FILE -> {
+                val path = i?.getStringExtra("path"); val name = i?.getStringExtra("name") ?: "file"; val mime = i?.getStringExtra("mime") ?: "application/octet-stream"
+                if (path != null) { val f = java.io.File(path); val bytes = try { f.readBytes() } catch (_: Exception) { null }; f.delete(); if (bytes != null) sendFile(name, mime, bytes) }
+            }
+            ACTION_SOS -> {
+                val message = i?.getStringExtra("message") ?: "SOS triggered from DeviceLink."
+                triggerSos(message)
+                if (!running || ended) h.postDelayed({ if (ended) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() } }, 500)
+            }
             ACTION_REVOKE -> {
                 val pk = i?.getStringExtra("pk")
                 listenTopics.entries.removeAll { it.value.pk == pk }
@@ -243,10 +342,8 @@ class SessionService : Service() {
 
     // ---------- pairing via typed short code (alternative to scanning the QR) ----------
     private fun lookupCode(code: String) {
-        if (code.length != 8) {
-            val hint = if (code.length == 12) " That looks like the site's key FINGERPRINT (3 groups of 4), not the pairing code — the actual code is the other one shown on the website, 2 groups of 4 characters."
-                else " The pairing code is always 8 characters (shown as 2 groups of 4, e.g. QG39-97JM)."
-            end("That doesn't look like a pairing code.$hint", null, resume = true); return
+        if (code.length != 6) {
+            end("The pairing code is always exactly 6 digits (e.g. 482 913). Check the website and try again.", null, resume = true); return
         }
         Bus.ui.value = Ui.Working("Looking up code $code…")
         val client = MqttLite(RELAY_URL)
@@ -382,7 +479,8 @@ class SessionService : Service() {
             }
             override fun onMessage(b: DataChannel.Buffer) {
                 val bytes = ByteArray(b.data.remaining()); b.data.get(bytes)
-                val s = String(bytes); h.post { onMsg(s) }
+                if (b.binary) { h.post { onFileChunk(bytes) } }
+                else { val s = String(bytes); h.post { onMsg(s) } }
             }
         })
         if (ch.state() == DataChannel.State.OPEN) h.post { onOpen() }
@@ -395,9 +493,12 @@ class SessionService : Service() {
         store.find(sitePk)?.let { store.put(it.copy(lastSeen = lastRx)) }
         send(JSONObject().put("t", "hello").put("v", 1).put("model", "${Build.MANUFACTURER} ${Build.MODEL}").put("android", Build.VERSION.RELEASE))
         Bus.ui.value = Ui.Connected(siteLabel, sas, lastRx, autoMode)
+        Bus.connectedSitePk.value = sitePk
         notify((if (autoMode) "Connected automatically to " else "Connected to ") + siteLabel, listening = false)
         h.postDelayed(watchdog, 5000)
         startStatusLoop()
+        val pending = store.pendingGeofenceEvents
+        if (pending.isNotEmpty()) { pending.forEach { try { send(JSONObject(it)) } catch (_: Exception) {} }; store.pendingGeofenceEvents = emptyList() }
     }
 
     private val watchdog = object : Runnable {
@@ -428,7 +529,143 @@ class SessionService : Service() {
                 else { pendingTrackId = id; Bus.trackRequest.value = siteLabel }
             }
             "track-stop" -> stopTracking("site")
+            "camera-request" -> { pendingCameraId = m.optString("id"); Bus.cameraRequest.value = siteLabel } // always asks — no remembered option for camera
+            "camera-stop" -> stopCameraFeature("site")
+            "camera-switch" -> media?.switchCamera()
+            "mic-request" -> { pendingMicId = m.optString("id"); Bus.micRequest.value = siteLabel }
+            "mic-stop" -> stopMicFeature("site")
+            "renegotiate-answer" -> media?.applyRemoteAnswer(m.optString("sdp"))
+            "chat" -> {
+                val id = m.optString("id"); val text = m.optString("text")
+                store.appendChat(sitePk, Store.ChatMsg(id, "site", text, m.optLong("ts", System.currentTimeMillis())))
+                Bus.chatUpdated.value = System.currentTimeMillis()
+                send(JSONObject().put("t", "chat-ack").put("id", id))
+            }
+            "chat-ack" -> Bus.chatUpdated.value = System.currentTimeMillis()
+            "file-meta" -> {
+                incomingFile = IncomingFile(m.optString("name"), m.optLong("size"), m.optString("mime"))
+                Bus.fileProgress.value = m.optString("name") to 0
+            }
+            "file-done" -> {
+                val f = incomingFile ?: return
+                val uri = f.save(this)
+                Bus.fileProgress.value = null
+                notify((if (autoMode) "Connected automatically to " else "Connected to ") + siteLabel, listening = false)
+                if (uri != null) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(5, NotificationCompat.Builder(this, CH).setSmallIcon(R.drawable.ic_stat)
+                        .setContentTitle("File received: " + f.name).setAutoCancel(true).build())
+                }
+                incomingFile = null
+            }
+            "geofence-set" -> {
+                val arr = m.optJSONArray("geofences") ?: org.json.JSONArray()
+                store.geofences = (0 until arr.length()).map {
+                    val o = arr.getJSONObject(it)
+                    Store.Geofence(o.getString("id"), o.getString("name"), o.getDouble("lat"), o.getDouble("lng"), o.getDouble("radiusM"), o.getBoolean("alertEnter"), o.getBoolean("alertExit"))
+                }
+            }
+            "lost-mode-enable" -> {
+                val lm = Store.LostModeState(true, m.optString("title"), m.optString("message"), m.optString("phone"))
+                store.lostMode = lm; Bus.lostModeState.value = lm
+                launchLostModeScreen()
+                send(JSONObject().put("t", "lost-mode-enabled"))
+            }
+            "lost-mode-disable" -> {
+                val lm = Store.LostModeState(false)
+                store.lostMode = lm; Bus.lostModeState.value = lm
+                send(JSONObject().put("t", "lost-mode-disabled"))
+            }
         }
+    }
+
+    // ---------- Priority 10: SOS ----------
+    private fun triggerSos(message: String) {
+        val loc = SosSender.bestEffortLocation(this)
+        val locText = if (loc != null) " Location: https://maps.google.com/?q=${loc.latitude},${loc.longitude}" else " (no location fix available)"
+        val contacts = store.sosContacts
+        val smsOk = SosSender.sendSms(this, contacts, message + locText)
+        val notifiedSite = connected && run {
+            val o = JSONObject().put("t", "sos").put("message", message).put("ts", System.currentTimeMillis())
+            if (loc != null) o.put("lat", loc.latitude).put("lng", loc.longitude).put("accuracy", loc.accuracy)
+            send(o); true
+        }
+        store.appendSos(Store.SosRecord(System.currentTimeMillis(), message, if (smsOk) contacts.size else 0, notifiedSite))
+        Bus.sosStatus.value = when {
+            contacts.isEmpty() && !notifiedSite -> "No SOS contacts configured and no site connected — add a contact in Settings."
+            else -> "SOS sent" + (if (smsOk) " via SMS to ${contacts.size} contact(s)" else "") + (if (notifiedSite) " and to the connected site" else "")
+        }
+    }
+
+    private fun onFileChunk(bytes: ByteArray) {
+        val f = incomingFile ?: return
+        f.addChunk(bytes)
+        Bus.fileProgress.value = f.name to if (f.size > 0) (100 * f.received / f.size).toInt() else 0
+    }
+
+    /** Sends a file the phone's user picked, chunked, over the DataChannel. */
+    fun sendFile(name: String, mime: String, bytes: ByteArray) {
+        if (!connected) return
+        sendingFileName = name
+        val fileId = java.util.UUID.randomUUID().toString()
+        send(JSONObject().put("t", "file-meta").put("id", fileId).put("name", name).put("size", bytes.size).put("mime", mime))
+        val chunkSize = 16 * 1024
+        var off = 0
+        while (off < bytes.size) {
+            val end = minOf(off + chunkSize, bytes.size)
+            try { dc?.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(bytes.copyOfRange(off, end)), true)) } catch (_: Exception) { break }
+            off = end
+            Bus.fileProgress.value = name to (100 * off / bytes.size)
+        }
+        send(JSONObject().put("t", "file-done").put("id", fileId))
+        Bus.fileProgress.value = null
+        sendingFileName = null
+    }
+
+    /** Sends a chat message the phone's user typed. */
+    fun sendChat(text: String) {
+        if (!connected) return
+        val id = java.util.UUID.randomUUID().toString(); val ts = System.currentTimeMillis()
+        store.appendChat(sitePk, Store.ChatMsg(id, "phone", text, ts))
+        Bus.chatUpdated.value = ts
+        send(JSONObject().put("t", "chat").put("id", id).put("text", text).put("ts", ts))
+    }
+
+    // ---------- Parts 5 & 6: camera / mic ----------
+    private fun ensureMedia(): MediaController? {
+        val p = pc ?: return null
+        if (media == null) media = MediaController(this, factory!!, MediaEgl.base, p) { send(it) }
+        return media
+    }
+    private fun approveCamera() {
+        val id = pendingCameraId ?: return
+        Bus.cameraRequest.value = null
+        val ok = ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!ok) { send(JSONObject().put("t", "camera-denied").put("id", id)); pendingCameraId = null; return }
+        val m = ensureMedia()
+        if (m != null && m.startCamera(false)) {
+            Bus.cameraActive.value = true; Bus.localVideoTrack.value = m.localVideoTrack
+            send(JSONObject().put("t", "camera-started").put("id", id).put("facing", m.facing))
+        } else send(JSONObject().put("t", "camera-denied").put("id", id))
+        pendingCameraId = null
+    }
+    private fun stopCameraFeature(reason: String) {
+        media?.stopCamera()
+        if (Bus.cameraActive.value) { Bus.cameraActive.value = false; Bus.localVideoTrack.value = null; send(JSONObject().put("t", "camera-stopped").put("reason", reason)) }
+    }
+    private fun approveMic() {
+        val id = pendingMicId ?: return
+        Bus.micRequest.value = null
+        val ok = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!ok) { send(JSONObject().put("t", "mic-denied").put("id", id)); pendingMicId = null; return }
+        val m = ensureMedia()
+        if (m != null && m.startMic()) { Bus.micActive.value = true; send(JSONObject().put("t", "mic-started").put("id", id)) }
+        else send(JSONObject().put("t", "mic-denied").put("id", id))
+        pendingMicId = null
+    }
+    private fun stopMicFeature(reason: String) {
+        media?.stopMic()
+        if (Bus.micActive.value) { Bus.micActive.value = false; send(JSONObject().put("t", "mic-stopped").put("reason", reason)) }
     }
 
     // ---------- Part 2: periodic status ----------
@@ -497,6 +734,11 @@ class SessionService : Service() {
         locationTracker?.stop(); locationTracker = null; Bus.tracking.value = false
         ring.stop(); Bus.ringing.value = false
         pendingTrackId = null; Bus.trackRequest.value = null
+        media?.stopAll(); media = null
+        Bus.cameraActive.value = false; Bus.micActive.value = false; Bus.localVideoTrack.value = null
+        pendingCameraId = null; pendingMicId = null; Bus.cameraRequest.value = null; Bus.micRequest.value = null
+        incomingFile = null; sendingFileName = null; Bus.fileProgress.value = null
+        Bus.connectedSitePk.value = null
     }
 
     override fun onDestroy() {
@@ -514,7 +756,11 @@ class SessionService : Service() {
     // at the moment it actually touches location, not just once at startup.
     private fun startFg(text: String) {
         val n = buildNotif(text, listening = false)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 29) startForeground(
+            NID, n,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        )
         else startForeground(NID, n)
     }
     private fun notify(text: String, listening: Boolean) = getSystemService(NotificationManager::class.java).notify(NID, buildNotif(text, listening))

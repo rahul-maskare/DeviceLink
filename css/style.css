@@ -79,3 +79,9 @@ select{background:var(--panel);color:var(--ink);border:1px solid var(--line);bor
 .detailsbody{padding-top:4px;max-height:60vh;overflow-y:auto}
 .maperr{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:12px;background:var(--panel);color:var(--bad);font-size:13px}
 .leafmap{position:relative}
+.livevideo{width:100%;border-radius:10px;background:#000;max-height:320px}
+
+.chatlog{max-height:220px}
+.chatlog li.me{text-align:right;color:var(--accent)}
+.chatlog li.them{text-align:left}
+label{display:inline-flex;align-items:center;gap:4px;font-size:13px}

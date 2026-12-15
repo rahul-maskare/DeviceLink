@@ -54,12 +54,14 @@ export async function unpack(text) {
   catch { throw new Error('The code is damaged or incomplete. Scan or paste it again.'); }
 }
 
-const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // excludes I, L, O, U — avoids misread characters
-/** Short, easy-to-type pairing code (default 8 chars, ~40 bits from crypto.getRandomValues). */
-export function shortCode(len = 8) {
-  const b = crypto.getRandomValues(new Uint8Array(len));
-  return [...b].map(x => CROCKFORD[x % 32]).join('');
+/** Strict 6-digit numeric pairing code (000000-999999), rejection-sampled from crypto.getRandomValues
+ *  so every value is equally likely (no modulo bias). ~19.9 bits of entropy — far less than the old
+ *  8-char alphanumeric code (~40 bits), a deliberate trade-off requested for a short, easy-to-type
+ *  numeric code. Mitigated with a short expiry and single use; see session.js / Android for both. */
+export function shortCode() {
+  const buf = new Uint32Array(1);
+  let n;
+  do { crypto.getRandomValues(buf); n = buf[0] % 1000000; } while (buf[0] >= Math.floor(0xFFFFFFFF / 1000000) * 1000000);
+  return String(n).padStart(6, '0');
 }
-export function normalizeCode(s) {
-  return String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
-}
+export function normalizeCode(s) { return String(s || '').replace(/[^0-9]/g, ''); }

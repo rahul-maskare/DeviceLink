@@ -2,9 +2,9 @@
 // Two ways to exchange the offer/answer (both produce the identical signed envelopes):
 //   - manual: shown as a QR / paste code (first pairing, or a forced reconnect)
 //   - relay:  carried automatically over a free public MQTT relay (every reconnect after pairing)
-import * as C from './crypto.js';
-import { MqttClient } from './mqtt.js';
-import { Backoff } from './backoff.js';
+import * as C from './crypto.js?v=7';
+import { MqttClient } from './mqtt.js?v=7';
+import { Backoff } from './backoff.js?v=7';
 
 export const DEFAULT_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
 // Two independent free public brokers, tried in order with automatic failover (see mqtt.js). A
@@ -14,6 +14,34 @@ const HEARTBEAT_MS = 5000, DEAD_MS = 15000, CONNECT_MS = 25000, OFFER_TIMEOUT_MS
 const sessions = new Map();
 
 export const get = id => sessions.get(id);
+
+const trackHandlers = new Map();
+const binHandlers = new Map(); // deviceId -> (ArrayBuffer) => void, for file-transfer chunks
+export function onBinary(deviceId, handler) { binHandlers.set(deviceId, handler); }
+export function offBinary(deviceId) { binHandlers.delete(deviceId); }
+/** Sends a raw binary chunk (file transfer) over an online device's DataChannel. */
+export function sendBinary(deviceId, arrayBuffer) {
+  const s = sessions.get(deviceId);
+  if (!s || s.state !== 'online') return false;
+  s.dc.send(arrayBuffer);
+  return true;
+} // deviceId -> (event) => void
+/** Registers a handler for incoming remote media tracks (camera/mic) for one device. */
+export function onTrack(deviceId, handler) { trackHandlers.set(deviceId, handler); }
+export function offTrack(deviceId) { trackHandlers.delete(deviceId); }
+
+/** Applies a renegotiation offer the PHONE sent (it added a camera/mic track) and returns the
+ *  signed-free answer SDP to send back over the DataChannel. Plain SDP exchange is fine here —
+ *  unlike the initial pairing offer/answer, this travels over the channel that's already
+ *  authenticated and encrypted (DTLS), so it needs no separate signature of its own. */
+export async function applyRenegotiationOffer(deviceId, sdp) {
+  const s = sessions.get(deviceId);
+  if (!s || s.state !== 'online') throw new Error('device is not connected');
+  await s.pc.setRemoteDescription({ type: 'offer', sdp });
+  const answer = await s.pc.createAnswer();
+  await s.pc.setLocalDescription(answer);
+  return s.pc.localDescription.sdp;
+}
 
 function waitIce(pc, ms = 3500) {
   return new Promise(res => {
@@ -44,9 +72,12 @@ async function buildOffer(device, stun, emit) {
   const old = sessions.get(device.id); if (old) end(old, 'restarted');
   const pc = new RTCPeerConnection({ iceServers: stun.length ? [{ urls: stun }] : [] });
   const dc = pc.createDataChannel('dl', { ordered: true });
+  dc.binaryType = 'arraybuffer'; // explicit: don't rely on the browser's default (historically 'blob')
   const s = { id: device.id, pc, dc, emit, state: 'pairing', lastRx: 0, offerSdp: null, phonePk: device.phonePk || null, sitePk: C.pubRaw(device.key), ended: false, cleanup: [], onEnd: null };
   sessions.set(device.id, s);
   emit(s.id, 'state', { state: 'pairing' });
+
+  pc.ontrack = e => { trackHandlers.get(device.id)?.(e); };
 
   dc.onopen = () => {
     s.lastRx = Date.now(); s.state = 'online'; s.onOnline?.();
@@ -60,6 +91,7 @@ async function buildOffer(device, stun, emit) {
   };
   dc.onmessage = e => {
     s.lastRx = Date.now();
+    if (e.data instanceof ArrayBuffer) { binHandlers.get(device.id)?.(e.data); return; }
     let m; try { m = JSON.parse(e.data); } catch { return; }
     if (m.t === 'bye' || m.t === 'revoked') { emit(s.id, m.t, m); end(s, m.t === 'revoked' ? 'access revoked on phone' : 'phone disconnected (' + (m.reason || 'bye') + ')'); }
     else if (m.t === 'hello') emit(s.id, 'hello', m);
@@ -288,7 +320,7 @@ export async function publishPairingCode(device, packedOffer) {
     codeWatchers.delete(device.id);
     client.publish('dl/pair/' + code, '', true);
     const s = sessions.get(device.id); if (s && s.state === 'pairing') end(s, 'pairing code expired');
-  }, 10 * 60 * 1000);
+  }, 5 * 60 * 1000); // shorter window than before: a 6-digit numeric code has far less keyspace than the old 8-char one
   codeWatchers.set(device.id, { code, timer });
   return code;
 }
